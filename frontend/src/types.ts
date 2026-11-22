@@ -250,3 +250,13 @@ export type LineageResponse = ApiOk<{
   trustedEntry?: Record<string, unknown>;
   sections: LineageSection[];
 }>;
+
+export type ReportCoverCopy = {
+  coverTitle: string;
+  coverSubtitle: string;
+  coverAuthor: string;
+  coverDate: string;
+  coverSmallPrint: string;
+};
+
+export type ReportCover = ReportCoverCopy & { coverTemplateId: string };

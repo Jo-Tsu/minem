@@ -13,7 +13,7 @@
 
 .report-cover-options {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -63,4 +63,10 @@
   aspect-ratio: 16 / 9;
   border-radius: 5px;
   background: #080f1d;
+}
+
+.cover-layout-hint {
+  margin: 0;
+  color: #536577;
+  font-size: 13px;
 }

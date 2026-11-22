@@ -45,8 +45,8 @@
       <button type="button" id="next" aria-label="下一页" title="下一页（→ / 空格）">›</button>
       <button type="button" id="fullscreen" aria-label="全屏" title="全屏（F）">⛶</button>
     </nav>
-    <div class="tools" aria-label="链接工具">
-      <button type="button" id="copy">复制本页链接</button>
+    <div class="tools" aria-label="页面工具">
+      <button type="button" id="copy">复制本页编号</button>
       <button type="button" id="reload">刷新</button>
     </div>
     <output class="notice" role="status" hidden></output>
@@ -60,6 +60,7 @@
     const pageInput = document.querySelector("#page");
     const previous = document.querySelector("#previous");
     const next = document.querySelector("#next");
+    const copy = document.querySelector("#copy");
     const fullscreen = document.querySelector("#fullscreen");
     const notice = document.querySelector(".notice");
     const loading = document.querySelector("#page-loading");
@@ -205,6 +206,7 @@
         if (state.ready || !frame) activatePage(index, state);
         previous.disabled = index === 0;
         next.disabled = index === pages.length - 1;
+        copy.disabled = !pages[index].code;
       }
       if (updateHash) {
         const url = new URL(location.href);
@@ -269,18 +271,16 @@
       fullscreen.setAttribute("aria-label", label);
       fullscreen.title = label + "（F）";
     });
-    document.querySelector("#copy").onclick = async () => {
-      const page = pages[index];
-      const url = new URL(page.copySrc || location.href, location.href);
-      url.searchParams.delete("embed");
-      if (!page.copySrc) url.hash = "p=" + encodeURIComponent(page.id);
+    copy.onclick = async () => {
+      const code = pages[index]?.code;
+      if (!code) return;
       try {
-        await navigator.clipboard.writeText(url.href);
-        notice.textContent = "已复制本页链接";
+        await navigator.clipboard.writeText(code);
+        notice.textContent = "已复制本页编号";
         notice.hidden = false;
         clearTimeout(noticeTimer);
         noticeTimer = setTimeout(() => { notice.hidden = true; }, 1400);
-      } catch { window.prompt("复制本页链接", url.href); }
+      } catch { window.prompt("复制本页编号", code); }
     };
     document.querySelector("#reload").onclick = () => {
       const state = frames.get(index);

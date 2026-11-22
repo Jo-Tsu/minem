@@ -3,15 +3,18 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { Asset } from "../types";
 import { api } from "../api";
+import { CoverFields, coverCopyValid, emptyCoverCopy } from "./ReportCoverEditor";
 
 export function ReportDialog({ controls, close, createReport }: {
   controls: Asset[];
   close: () => void;
-  createReport: (payload: { title: string; note: string; pageIds: string[]; coverTemplateId: string }) => Promise<void>;
+  createReport: (payload: Parameters<typeof api.createReport>[0]) => Promise<void>;
 }) {
   const [title, setTitle] = useState("新建汇报素材");
   const [note, setNote] = useState("");
   const [coverTemplateId, setCoverTemplateId] = useState("cover-1");
+  const [coverCopy, setCoverCopy] = useState(emptyCoverCopy);
+  const validCover = coverCopyValid(coverTemplateId, coverCopy);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [available, setAvailable] = useState(controls);
@@ -45,11 +48,14 @@ export function ReportDialog({ controls, close, createReport }: {
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (submitting.current || !pageIds.length) return;
+    if (submitting.current || !pageIds.length || !validCover) return;
     submitting.current = true;
     setBusy(true);
     try {
-      await createReport({ title: title.trim(), note: note.trim(), pageIds, coverTemplateId });
+      await createReport({
+        title: title.trim(), note: note.trim(), pageIds, coverTemplateId,
+        ...coverCopy,
+      });
     } finally {
       submitting.current = false;
       setBusy(false);
@@ -62,11 +68,12 @@ export function ReportDialog({ controls, close, createReport }: {
         <header><div><span>REPORT</span><h2>新增汇报素材</h2><p>选择页面素材，生成独立汇报。</p></div><button className="icon-btn" type="button" onClick={close} aria-label="关闭"><X size={15} /></button></header>
         <label className="import-field"><span>汇报标题</span><input required value={title} onChange={(event) => setTitle(event.target.value)} /></label>
         <fieldset className="report-cover-picker" disabled={busy}><legend>封面模板</legend><div className="report-cover-options">
-          {[1, 2, 3].map((number) => <label className="report-cover-option" key={number}>
+          {[1, 4].map((number) => <label className="report-cover-option" key={number}>
             <img src={`/report-covers/cover-${number}.webp`} width={1920} height={1080} alt="" />
             <span><input type="radio" name="coverTemplateId" value={`cover-${number}`} checked={coverTemplateId === `cover-${number}`} onChange={(event) => setCoverTemplateId(event.target.value)} />封面 {number}</span>
           </label>)}
         </div></fieldset>
+        <CoverFields template={coverTemplateId} copy={coverCopy} change={setCoverCopy} busy={busy} />
         <label className="import-field"><span>搜索页面素材</span><input value={query} disabled={busy} onChange={(event) => setQuery(event.target.value)} placeholder="按名称或编号搜索整个页面库" /></label>
         <div className="page-picker-grid report-page-picker" aria-label="选择页面素材">
           {available.map((asset) => <button key={asset.id} type="button" role="checkbox" aria-checked={pageIds.includes(asset.id)} aria-label={`${asset.title} · ${asset.asset_code}`} className={`page-picker-card${pageIds.includes(asset.id) ? " is-selected" : ""}`} disabled={busy} onClick={() => toggle(asset)}>
@@ -80,7 +87,7 @@ export function ReportDialog({ controls, close, createReport }: {
         {hasNext ? <button className="secondary" type="button" disabled={busy || loading} onClick={() => void load(page + 1)}>加载更多页面</button> : null}
         <div className="report-selected-pages"><span>已选择 {pageIds.length} 页，按选择顺序编排</span>{selected.map((asset, index) => <button key={asset.id} type="button" disabled={busy} onClick={() => toggle(asset)} title="取消选择">{index + 1}. {asset.title}<X size={12} /></button>)}</div>
         <label className="import-field"><span>备注</span><input value={note} onChange={(event) => setNote(event.target.value)} /></label>
-        <footer><button className="primary" type="submit" disabled={busy || !pageIds.length}>{busy ? "正在创建" : "创建汇报素材"}</button><button className="secondary" type="button" onClick={close}>取消</button></footer>
+        <footer><button className="primary" type="submit" disabled={busy || !pageIds.length || !validCover}>{busy ? "正在创建" : "创建汇报素材"}</button><button className="secondary" type="button" onClick={close}>取消</button></footer>
       </form>
     </div>
   );

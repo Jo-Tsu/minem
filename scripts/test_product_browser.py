@@ -160,16 +160,52 @@ class ProductBrowserChecks(unittest.TestCase):
         self.assertIsNotNone(self.api.get("/api/assets/" + self.pages[0]).json().get("asset"))
 
     def test_report_creation_keeps_selected_cover(self):
+        for number, alignment in ((1, "left"), (4, "center")):
+            with self.subTest(cover=number):
+                self.check_report_cover(number, alignment)
+
+    def check_report_cover(self, number, alignment):
         self.page.goto(self.base, wait_until="networkidle")
         self.page.get_by_role("button", name="新建汇报", exact=True).click()
         form = self.page.locator("form.import-panel")
         form.get_by_label("汇报标题").fill("Selected cover report")
-        form.locator('input[value="cover-2"]').check()
+        self.assertEqual(form.locator('input[name="coverTemplateId"]').evaluate_all("inputs => inputs.map(input => input.value)"), ["cover-1", "cover-4"])
+        form.locator(f'input[value="cover-{number}"]').check()
+        form.get_by_label("封面主标题").fill("先协同打底 再 AI 跃迁")
+        form.get_by_label("封面副标题").fill("交流 & 展望 <2026>")
+        form.get_by_label("署名 / 团队").fill("项目团队")
+        form.get_by_label("封面日期").fill("2026 年 11 月")
+        form.get_by_label("封面小字").fill("内部交流 <初稿>")
         with self.page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/api/reports")) as saved:
             form.get_by_role("button", name="创建汇报素材", exact=True).click()
         asset = saved.value.json()["asset"]
         manifest = json.loads((Path(self.runtime.name) / "extracted" / asset["id"] / "manifest.json").read_text())
-        self.assertEqual(manifest["cover_template"], "cover-2")
+        self.assertEqual(manifest["cover_template"], f"cover-{number}")
+        self.page.goto(self.base + asset["preview_url"] + "?cover=1")
+        cover = self.page.frame_locator("iframe.deck-frame")
+        cover.get_by_role("heading", name="先协同打底 再 AI 跃迁").wait_for()
+        cover.get_by_text("交流 & 展望 <2026>", exact=True).wait_for()
+        self.assertIn("项目团队 · 2026 年 11 月", cover.locator("footer").inner_text())
+        cover.get_by_text("内部交流 <初稿>", exact=True).wait_for()
+        self.page.goto(self.base + "/?arrange=" + asset["id"])
+        self.page.get_by_role("button", name="编辑封面", exact=True).click()
+        editor = self.page.get_by_role("dialog", name="编辑封面")
+        small_print = editor.get_by_label("封面小字")
+        small_print.wait_for()
+        self.assertEqual(small_print.input_value(), "内部交流 <初稿>")
+        small_print.fill("内部交流 <定稿>")
+        editor.get_by_label("封面主标题").fill("调整后的主标题")
+        editor.get_by_role("button", name="保存封面").click()
+        editor.wait_for(state="hidden")
+        self.page.goto(self.base + asset["preview_url"] + "?cover=1")
+        cover.get_by_role("heading", name="调整后的主标题").wait_for()
+        cover.get_by_text("内部交流 <定稿>", exact=True).wait_for()
+        self.assertEqual(cover.locator(".cover-text").evaluate("node => getComputedStyle(node).textAlign"), alignment)
+        with zipfile.ZipFile(io.BytesIO(self.export_html(asset))) as archive:
+            self.assertTrue(any(
+                "内部交流 &lt;定稿&gt;" in archive.read(name).decode()
+                for name in archive.namelist() if name.endswith(".html")
+            ))
 
     def test_report_creation_can_search_the_whole_page_library(self):
         searched = []

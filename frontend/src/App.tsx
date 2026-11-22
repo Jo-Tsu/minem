@@ -33,6 +33,7 @@ import { CaseControlLibrary } from "./components/CaseControlLibrary";
 import { ImportDialog, ImportTaskDock, ImportHistoryDialog } from "./components/ImportWidgets";
 import type { ImportMode } from "./components/ImportWidgets";
 import { Workbench } from "./components/Workbench";
+import { ReportCoverEditor } from "./components/ReportCoverEditor";
 import { ReportDialog } from "./components/ReportDialog";
 import { ReportExportDialog } from "./components/ReportExportDialog";
 import type {
@@ -689,7 +690,7 @@ function App() {
     setCreateReportOpen(true);
   }, [showToast]);
 
-  const createReport = useCallback(async (payload: { title: string; note?: string; pageIds: string[]; coverTemplateId: string }) => {
+  const createReport = useCallback(async (payload: Parameters<typeof api.createReport>[0]) => {
     const data = await api.createReport(payload);
     if (data.ok === false || !data.asset) {
       showToast(data.error || "新增汇报素材失败");
@@ -1289,6 +1290,7 @@ function DetailSection({ title, children }: { title: string; children: React.Rea
 }
 
 function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: { asset: Asset; close: () => void; showToast: (text: string) => void; refreshAsset: (assetId: string) => Promise<void> }) {
+  const [coverEditorOpen, setCoverEditorOpen] = useState(false);
   const [arrangement, setArrangement] = useState<ReportArrangement | null>(null);
   const [draggedId, setDraggedId] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1433,7 +1435,7 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
   };
   const requestClose = () => dirty ? setConfirmClose(true) : close();
   return <section className="arrangement-workspace" aria-label="汇报页面编排">
-    <header className="arrangement-toolbar"><div><button className="icon-btn" title="返回汇报" aria-label="返回汇报" type="button" disabled={busy} onClick={requestClose}><ChevronRight className="back-icon" size={18} /></button><code>页面编排</code><h2>{asset.title}</h2></div><div className="modal-actions"><button className="secondary" type="button" disabled={busy} onClick={openPicker}><Plus size={16} />插入页面</button><button className="primary" type="button" disabled={!dirty || busy} onClick={() => void confirm()}>{busy ? <Loader2 className="spin" size={16} /> : <Check size={16} />}{busy ? "正在生效" : "确认编排"}</button></div></header>
+    <header className="arrangement-toolbar"><div><button className="icon-btn" title="返回汇报" aria-label="返回汇报" type="button" disabled={busy} onClick={requestClose}><ChevronRight className="back-icon" size={18} /></button><code>页面编排</code><h2>{asset.title}</h2></div><div className="modal-actions"><button className="secondary" type="button" disabled={busy} onClick={openPicker}><Plus size={16} />插入页面</button>{asset.source_type === "created-report" && <button className="secondary" type="button" disabled={busy} onClick={() => setCoverEditorOpen(true)}>编辑封面</button>}<button className="primary" type="button" disabled={!dirty || busy} onClick={() => void confirm()}>{busy ? <Loader2 className="spin" size={16} /> : <Check size={16} />}{busy ? "正在生效" : "确认编排"}</button></div></header>
     <div className="arrangement-content">
       <div className="arrangement-save-status" role="status">{busy ? "正在保存，请稍候…" : dirty ? "有未保存的修改" : "当前编排已保存，可继续修改"}</div>
       {saveError ? <p className="arrangement-save-error error-text" role="alert">{saveError}</p> : null}
@@ -1443,6 +1445,7 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
           <div className="arrangement-copy"><span>#{String(index + 1).padStart(2, "0")}</span><strong>{page.title}</strong><small>{page.code}</small></div>
           <div className="arrangement-actions"><GripVertical size={16} /><button className="icon-btn" type="button" title={page.hidden ? "恢复页面" : "隐藏页面"} aria-label={page.hidden ? "恢复页面" : "隐藏页面"} disabled={busy} onClick={() => setArrangement({ ...arrangement, pages: arrangement.pages.map((item, itemIndex) => itemIndex === index ? { ...item, hidden: !item.hidden } : item) })}>{page.hidden ? <Eye size={15} /> : <EyeOff size={15} />}</button><button className="icon-btn danger-icon" type="button" title="从当前汇报移出" aria-label="从当前汇报移出" disabled={busy} onClick={() => removePage(page.id)}><Trash2 size={15} /></button></div>
         </article>)}</div></div>
+    {coverEditorOpen && <ReportCoverEditor reportId={asset.id} close={() => setCoverEditorOpen(false)} saved={() => { setCoverEditorOpen(false); showToast("封面已保存"); void refreshAsset(asset.id); }} />}
     {saveResult ? <div className="modal arrangement-saved-modal" role="dialog" aria-modal="true" aria-labelledby="arrangement-saved-title" onKeyDown={(event) => { if (event.key === "Escape") setSaveResult(null); }}>
       <button className="modal-mask" type="button" onClick={() => setSaveResult(null)} aria-label="关闭保存提示" />
       <section className="modal-panel confirm-panel"><CheckCircle2 className="saved-icon" size={32} /><h2 id="arrangement-saved-title">保存成功</h2><p>{saveResult.warning || "最新编排已生效。可立即查看汇报，或继续调整页面。"}</p><footer>

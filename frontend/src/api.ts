@@ -1,3 +1,4 @@
+import type { ReportCover, ReportCoverCopy } from "./types";
 import type {
   ApiOk,
   Asset,
@@ -87,8 +88,12 @@ export const api = {
   asset: (assetId: string) => getJson<ApiOk<{ asset: Asset }>>(`/api/assets/${encodeURIComponent(assetId)}`),
   assetVersions: (assetId: string) => getJson<ApiOk<{ groupId: string; versions: Asset[] }>>(`/api/assets/${encodeURIComponent(assetId)}/versions`),
   assetLineage: (assetId: string) => getJson<LineageResponse>(`/api/assets/${encodeURIComponent(assetId)}/lineage`),
-  createReport: (body: { title: string; pageIds: string[]; note?: string; coverTemplateId?: string }) =>
+  createReport: (body: { title: string; pageIds: string[]; note?: string; coverTemplateId?: string } & Partial<ReportCoverCopy>) =>
     postJson<ApiOk<{ asset: Asset; url: string }>>("/api/reports", body),
+  reportCover: (reportId: string) =>
+    getJson<ApiOk<{ cover: ReportCover }>>(`/api/reports/${encodeURIComponent(reportId)}/cover`),
+  updateReportCover: (reportId: string, copy: ReportCoverCopy) =>
+    postJson<ApiOk<{ cover: ReportCover }>>(`/api/reports/${encodeURIComponent(reportId)}/cover`, copy),
   reportArrangement: (reportId: string) =>
     getJson<ApiOk<ReportArrangement>>(`/api/reports/${encodeURIComponent(reportId)}/arrangement`),
   updateReportArrangement: (reportId: string, body: { pageOrder: string[]; hiddenPageIds: string[]; insertedControlIds?: string[]; removedPageIds?: string[]; expectedUpdatedAt?: number }) =>

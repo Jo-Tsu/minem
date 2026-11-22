@@ -124,7 +124,7 @@ ROOT = RESOURCE_ROOT
 PUBLIC = RESOURCE_ROOT / "public"
 REPORT_COVERS = RESOURCE_ROOT / "templates" / "report-covers"
 DEFAULT_REPORT_COVER = "cover-1"
-REPORT_COVER_IDS = frozenset((DEFAULT_REPORT_COVER, "cover-2", "cover-3"))
+REPORT_COVER_IDS = frozenset((DEFAULT_REPORT_COVER, "cover-2", "cover-3", "cover-4"))
 DATA = RUNTIME_ROOT / "data"
 UPLOADS = RUNTIME_ROOT / "uploads"
 EXTRACTED = RUNTIME_ROOT / "extracted"
@@ -1840,10 +1840,55 @@ def native_deck_view(page_items):
     return source, [number for _, number in frames]
 
 
-def online_native_deck(source, numbers, *, single_page=False, cover_title=None):
+def online_native_deck(source, numbers, *, single_page=False, cover_title=None, page_codes=()):
     deck = read_native_deck(source)
     source_url = "/extracted/" + quote(source.relative_to(EXTRACTED.resolve()).as_posix(), safe="/")
-    return render_native_deck(deck, numbers, resolve_deck_base(deck, source_url), single_page=single_page, cover_title=cover_title)
+    document = render_native_deck(deck, numbers, resolve_deck_base(deck, source_url), single_page=single_page, cover_title=cover_title)
+    if cover_title is not None or not any(page_codes):
+        return document
+    codes = json.dumps(page_codes, ensure_ascii=False).replace("<", "\\u003c")
+    tools = """<style>
+.minem-copy-code{position:fixed;z-index:10000;top:max(12px,env(safe-area-inset-top));
+right:max(12px,env(safe-area-inset-right));padding:8px 12px;border:1px solid #8396b761;
+border-radius:10px;background:#101a2bed;color:#fff;font:inherit;cursor:pointer}
+.minem-copy-code:disabled{opacity:.5;cursor:default}
+</style><script>
+(() => {
+  const options = new URLSearchParams(location.search);
+  if (options.get("embed") === "1" || options.get("cover") === "1") return;
+  const codes = __CODES__;
+  document.addEventListener("DOMContentLoaded", () => {
+    const frames = Array.from(document.querySelectorAll(".deck > .slide-frame"));
+    if (frames.length !== codes.length) return;
+    const button = document.createElement("button");
+    button.className = "minem-copy-code";
+    button.type = "button";
+    const label = "复制本页编号";
+    button.textContent = label;
+    let timer;
+    const currentCode = () => {
+      const index = frames.findIndex(frame => frame.classList.contains("is-current"));
+      return codes[index < 0 && codes.length === 1 ? 0 : index];
+    };
+    const update = () => { button.disabled = !currentCode(); };
+    const observer = new MutationObserver(update);
+    for (const frame of frames) observer.observe(frame, {attributes:true, attributeFilter:["class"]});
+    button.onclick = async () => {
+      const code = currentCode();
+      if (!code) return;
+      try {
+        await navigator.clipboard.writeText(code);
+        button.textContent = "已复制本页编号";
+        clearTimeout(timer);
+        timer = setTimeout(() => { button.textContent = label; }, 1400);
+      } catch { window.prompt(label, code); }
+    };
+    document.body.append(button);
+    update();
+  }, {once:true});
+})();
+</script>""".replace("__CODES__", codes, 1)
+    return re.sub(r"</body\s*>", lambda match: tools + match[0], document, count=1, flags=re.IGNORECASE)
 
 
 def report_public_page_items(report_id):
@@ -3523,7 +3568,7 @@ def report_viewer_html(title, page_items, release_url=""):
             "id": item.get("code") or f"page-{index}",
             "title": item.get("title") or f"第 {index} 页",
             "src": item.get("displaySrc") or item.get("src") or "",
-            "copySrc": item.get("copySrc") or "",
+            "code": item.get("code") or "",
             "width": size.get("width") or 1920,
             "height": size.get("height") or 1080,
         })
@@ -3538,7 +3583,9 @@ def packaged_page_cover_path(source):
     if not source or not source.is_file():
         return None
     manifest = read_json_file(source.parent / "manifest.json")
-    if manifest.get("format") != "minem-owned-page":
+    if manifest.get("format") != "minem-owned-page" or manifest.get("coverText"):
+        return None
+    if manifest.get("coverTemplate") in {"cover-1", "cover-4"} and '<meta name="minem-cover-copy"' in source.read_text(encoding="utf-8"):
         return None
     resources = manifest.get("resources") or []
     if not isinstance(resources, list) or not resources or not isinstance(resources[0], str):
@@ -3607,7 +3654,6 @@ def create_temp_report(payload):
             "code": control["asset_code"] or "",
             "src": preview_url,
             "displaySrc": control_public_url(control_id) if control_id in native_frames else "",
-            "copySrc": control_public_url(control_id),
             "canvas": None if control_id in native_frames else preview_meta_for_asset(control),
         })
 
@@ -3823,25 +3869,82 @@ def report_cover_path(cover_id):
     return REPORT_COVERS / f"{cover_id}.webp"
 
 
-def write_report_cover(target_root, cover_id):
+REPORT_COVER_TEXT_FIELDS = ("coverTitle", "coverSubtitle", "coverAuthor", "coverDate", "coverSmallPrint")
+
+
+def report_cover_copy(payload, cover_id):
+    limits = (24, 48, 48, 24, 96) if cover_id == "cover-1" else (48, 80, 48, 24, 96)
+    copy = {}
+    for field, limit in zip(REPORT_COVER_TEXT_FIELDS, limits):
+        value = payload.get(field, "")
+        if not isinstance(value, str) or len(value.strip()) > limit:
+            raise ValueError("封面文字超过长度限制或格式不正确")
+        copy[field] = value.strip()
+    return copy
+
+
+def render_report_cover(cover_id, copy):
+    cover_title, cover_subtitle, cover_author, cover_date, small_print = (
+        copy.get(field, "") for field in REPORT_COVER_TEXT_FIELDS
+    )
+    cover_text = cover_id in {"cover-1", "cover-4"} and any((cover_title, cover_subtitle, cover_author, cover_date, small_print))
+    document = (
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>封面</title>'
+        '<style>html,body{margin:0;width:100%;height:100%;background:#080f1d}'
+        'img{display:block;width:100%;height:100%;object-fit:contain}</style>'
+        '<img src="cover.webp" width="1920" height="1080" alt="封面"></html>'
+    )
+    if cover_text:
+        subtitle = f'<p>{html.escape(cover_subtitle)}</p>' if cover_subtitle else ''
+        heading = f'<h1>{html.escape(cover_title)}</h1>' if cover_title else ''
+        byline = " · ".join(html.escape(value) for value in (cover_author, cover_date) if value)
+        footer = f'<footer>{byline}</footer>' if byline else ''
+        if small_print:
+            footer = f'<footer>{byline}<small>{html.escape(small_print)}</small></footer>'
+        content = heading + subtitle if cover_id == "cover-1" else subtitle + heading
+        metadata = html.escape(json.dumps(copy, ensure_ascii=False), quote=True)
+        compact = " compact-cover" if cover_id == "cover-4" and len(cover_title) > 32 else ""
+        document = f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>封面</title>
+<meta name="minem-cover-copy" content="{metadata}">
+<style>
+html,body{{margin:0;height:100%;background:#080f1d}}
+body{{display:grid;place-items:center}}
+main{{position:relative;width:min(100vw, 177.7778vh);aspect-ratio:16/9;container-type:inline-size}}
+img{{display:block;width:100%;height:auto}}
+.cover-text{{position:absolute;top:56.3%;inset-inline:6.25%;text-align:center;
+font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+font-weight:700;overflow-wrap:anywhere}}
+.cover-text p{{margin:0 0 1.25cqw;color:#a6a6a6;font-size:2cqw;line-height:1.35}}
+.cover-text h1{{display:inline-block;margin:0;color:#b1d5f6;font-size:5cqw;line-height:1.16;
+background:linear-gradient(90deg,#e2fff7,#b1d5f6,#80a3ff);background-clip:text;color:transparent}}
+.cover-text footer{{margin-top:2.7cqw;color:#a6a6a6;font-size:1.55cqw;line-height:1.45}}
+.compact-cover .cover-text h1{{font-size:3.6cqw}}
+.cover-text small{{display:block;font-size:.83em;margin-top:.4em}}
+.cover-1 .cover-text{{top:26.4%;inset-inline:6.46% auto;width:51%;text-align:left}}
+.cover-1 h1{{display:block;background:none;color:white;font-size:5.21cqw;line-height:1.18}}
+.cover-1 p{{margin:2.4cqw 0 0;color:#ebedf0;font-size:2.08cqw;font-weight:600}}
+.cover-1 footer{{margin-top:3.2cqw;color:#d9dce1;font-weight:600}}
+</style><main class="{cover_id}{compact}"><img src="cover.webp" width="1920" height="1080" alt="">
+<div class="cover-text">{content}{footer}</div></main></html>'''
+    return document, cover_text
+
+
+def write_report_cover(target_root, cover_id, cover_copy=None):
     target = target_root / "pages" / "page-01"
     target.mkdir(parents=True)
     shutil.copyfile(report_cover_path(cover_id), target / "cover.webp")
     path = target / "index.html"
-    path.write_text(
-        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>封面</title>'
-        '<style>html,body{margin:0;width:100%;height:100%;background:#080f1d}'
-        'img{display:block;width:100%;height:100%;object-fit:contain}</style>'
-        '<img src="cover.webp" width="1920" height="1080" alt="封面"></html>',
-        encoding="utf-8",
-    )
+    document, cover_text = render_report_cover(cover_id, cover_copy or {})
+    path.write_text(document, encoding="utf-8")
     (target / "manifest.json").write_text(json.dumps({
-        "format": "minem-owned-page", "title": "封面", "resources": ["cover.webp"], "coverTemplate": cover_id,
+        "format": "minem-owned-page", "title": "封面", "resources": ["cover.webp"],
+        "coverTemplate": cover_id, "coverText": cover_text,
     }, ensure_ascii=False), encoding="utf-8")
     return path.relative_to(target_root).as_posix()
 
 
-def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPORT_COVER):
+def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPORT_COVER, cover_copy=None):
     if cover_id not in REPORT_COVER_IDS:
         return {"ok": False, "error": "请选择可用的封面模板"}
     with db() as conn:
@@ -3867,7 +3970,7 @@ def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPOR
     try:
         target_root.mkdir()
         owns_directory = True
-        cover_path = write_report_cover(target_root, cover_id)
+        cover_path = write_report_cover(target_root, cover_id, cover_copy)
         page_items.append({"title": "封面", "src": cover_path})
         manifest_pages.append({"display_page": 1, "title": "封面", "control_path": cover_path})
         with db() as conn:
@@ -3940,6 +4043,57 @@ def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPOR
         asset = add_version_counts(conn, [by_id[report_id]])[0]
     asset["trustedEntry"] = entry
     return {"ok": True, "asset": asset, "url": preview_url}
+
+
+def edit_report_cover(report_id, payload=None):
+    with db() as conn:
+        report = conn.execute(
+            "select * from assets where id=? and source_type='created-report' and asset_type='report'", (report_id,)
+        ).fetchone()
+        if not report:
+            return {"ok": False, "error": "这份汇报没有可编辑的 MineM 封面"}
+        path = (EXTRACTED / report["upload_id"] / "pages/page-01/index.html").resolve()
+        page = conn.execute(
+            """select a.* from report_page_slots s join assets a on a.id=s.control_id
+            where s.report_id=? and a.upload_id=? and a.source_path='pages/page-01/index.html'""",
+            (report_id, report["upload_id"]),
+        ).fetchone()
+    if not page or not path.is_relative_to(EXTRACTED.resolve()) or not path.is_file():
+        return {"ok": False, "error": "这份汇报没有可编辑的 MineM 封面"}
+    cover_id = read_json_file(path.parent / "manifest.json").get("coverTemplate")
+    if cover_id not in {"cover-1", "cover-4"}:
+        return {"ok": False, "error": "这份汇报的封面模板不支持文字编辑"}
+    document = path.read_text(encoding="utf-8")
+    if payload is None:
+        copy = dict.fromkeys(REPORT_COVER_TEXT_FIELDS, "")
+        metadata = re.search(r'<meta name="minem-cover-copy" content="([^"]*)">', document)
+        if metadata:
+            copy.update(json.loads(html.unescape(metadata[1])))
+        else:
+            legacy_text = document.partition('<div class="cover-text">')[2]
+            for field, tag in (("coverTitle", "h1"), ("coverSubtitle", "p"), ("coverAuthor", "footer")):
+                match = re.search(fr"<{tag}>(.*?)</{tag}>", legacy_text, re.DOTALL)
+                if match:
+                    copy[field] = html.unescape(match[1])
+            author, separator, date = copy["coverAuthor"].rpartition(" · ")
+            if separator:
+                copy.update(coverAuthor=author, coverDate=date)
+            elif re.search(r"\d{4}(?:年|-)", copy["coverAuthor"]):
+                copy.update(coverDate=copy["coverAuthor"], coverAuthor="")
+    else:
+        try:
+            copy = report_cover_copy(payload, cover_id)
+        except ValueError as error:
+            return {"ok": False, "error": str(error)}
+        if not copy["coverTitle"]:
+            return {"ok": False, "error": "请填写封面主标题"}
+        document, _ = render_report_cover(cover_id, copy)
+        with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
+            replacement = Path(temporary) / path.name
+            replacement.write_text(document, encoding="utf-8")
+            replacement.replace(path)
+        enqueue_thumbnail_refresh(page["id"], path, thumbnail_source_fingerprint(dict(page)))
+    return {"ok": True, "cover": {"coverTemplateId": cover_id, **copy}}
 
 
 def extracted_url_to_path(url):
@@ -4171,7 +4325,7 @@ class Handler(BaseHTTPRequestHandler):
             if frame:
                 source, number = frame
                 cover_title = control["title"] if parse_qs(parsed.query).get("cover") == ["1"] else None
-                self.send_html(online_native_deck(source, [number], single_page=True, cover_title=cover_title), cache_control="no-store")
+                self.send_html(online_native_deck(source, [number], single_page=True, cover_title=cover_title, page_codes=[control["asset_code"]]), cache_control="no-store")
                 return
             source_url = canonical_preview_url(control)
             self.send_html(
@@ -4212,7 +4366,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     document = report_viewer_html(title, cover)
             else:
-                document = online_native_deck(*native) if (native := native_deck_view(page_items)) else report_viewer_html(title, page_items)
+                document = online_native_deck(*native, page_codes=[item["code"] for item in page_items]) if (native := native_deck_view(page_items)) else report_viewer_html(title, page_items)
             self.send_html(document, cache_control="no-store, max-age=0")
             return
 
@@ -4222,8 +4376,14 @@ class Handler(BaseHTTPRequestHandler):
             if not result.get("ok"):
                 self.send_html(f"<!doctype html><meta charset='utf-8'><body>{html.escape(result.get('error') or '无法加载汇报编排')}</body>", 404)
                 return
-            document = online_native_deck(*native) if (native := native_deck_view(page_items)) else report_viewer_html(f"汇报编排 · {result['reportId']}", page_items)
+            document = online_native_deck(*native, page_codes=[item["code"] for item in page_items]) if (native := native_deck_view(page_items)) else report_viewer_html(f"汇报编排 · {result['reportId']}", page_items)
             self.send_html(document, cache_control="no-store, max-age=0")
+            return
+
+        if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/cover"):
+            report_id = unquote(parsed.path.removeprefix("/api/reports/").removesuffix("/cover").strip("/"))
+            result = edit_report_cover(report_id)
+            self.send_json(result, 200 if result["ok"] else 404)
             return
 
         if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/arrangement"):
@@ -4606,12 +4766,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
                 title, note = payload.get("title", ""), payload.get("note", "")
                 cover_id = payload.get("coverTemplateId", DEFAULT_REPORT_COVER)
-                if not isinstance(title, str) or not isinstance(note, str) or not isinstance(cover_id, str):
+                if not all(isinstance(value, str) for value in (title, note, cover_id)):
                     raise ValueError
+                cover_copy = report_cover_copy(payload, cover_id)
             except ValueError:
                 self.send_json({"ok": False, "error": "请提供有效的页面素材与汇报信息"}, 400)
                 return
-            result = create_report_from_pages([page_id.strip() for page_id in page_ids], title.strip(), note.strip(), cover_id)
+            result = create_report_from_pages(
+                [page_id.strip() for page_id in page_ids], title.strip(), note.strip(), cover_id,
+                cover_copy,
+            )
             self.send_json(result, 201 if result.get("ok") else 400)
             return
 
@@ -4747,6 +4911,13 @@ class Handler(BaseHTTPRequestHandler):
             )
             worker.start()
             self.send_json({"ok": True, "task": created_task}, 202)
+            return
+
+        if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/cover"):
+            report_id = unquote(parsed.path.removeprefix("/api/reports/").removesuffix("/cover").strip("/"))
+            payload = read_json_request(self.headers, self.rfile)
+            result = edit_report_cover(report_id, payload)
+            self.send_json(result, 200 if result["ok"] else 400)
             return
 
         if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/arrangement"):
