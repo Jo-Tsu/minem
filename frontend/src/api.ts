@@ -90,6 +90,10 @@ export const api = {
   assetLineage: (assetId: string) => getJson<LineageResponse>(`/api/assets/${encodeURIComponent(assetId)}/lineage`),
   createReport: (body: { title: string; pageIds: string[]; note?: string; coverTemplateId?: string } & Partial<ReportCoverCopy>) =>
     postJson<ApiOk<{ asset: Asset; url: string }>>("/api/reports", body),
+  startReportCopy: (reportId: string) =>
+    postEmpty<ApiOk<{ taskId: string }>>(`/api/reports/${encodeURIComponent(reportId)}/copy`),
+  reportCopy: (taskId: string) =>
+    getJson<ApiOk<{ status: "running" } | { status: "completed"; asset: Asset }>>(`/api/report-copies/${encodeURIComponent(taskId)}`),
   reportCover: (reportId: string) =>
     getJson<ApiOk<{ cover: ReportCover }>>(`/api/reports/${encodeURIComponent(reportId)}/cover`),
   updateReportCover: (reportId: string, copy: ReportCoverCopy) =>

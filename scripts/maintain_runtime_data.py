@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+import time
 import shutil
 import sqlite3
 import sys
@@ -15,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from minem.runtime_layout import history_root, maintenance_runtime_root
+from minem.runtime_layout import maintenance_runtime_root
 
 RUNTIME_ROOT = maintenance_runtime_root(ROOT)
 DB_PATH = RUNTIME_ROOT / "data" / "materials.db"
@@ -75,12 +77,46 @@ def zero_asset_uploads(conn: sqlite3.Connection) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def eligible_batch(conn, upload, cutoff):
+    """Only old failed imports qualify. Missing task history is not proof."""
+    key = upload["id"]
+    if not re.fullmatch(r"import-\d{8}-\d{6}-[0-9a-f]+", key) or upload["created_at"] >= cutoff:
+        return False
+    tasks = conn.execute("select status,updated_at from import_tasks where upload_id=?", (key,)).fetchall()
+    if not tasks or any(status != "failed" or stamp >= cutoff for status, stamp in tasks):
+        return False
+    for table in ("assets", "asset_history", "report_page_slots", "report_page_candidates",
+                  "report_page_arrangements", "report_page_normalizations", "report_export_tasks"):
+        names = [row[1] for row in conn.execute(f"pragma table_info({table})") if row[2].lower()=="text"]
+        if names and conn.execute(f"select 1 from {table} where " + " or ".join(
+                f'instr("{column}",?1)>0' for column in names) + " limit 1", (key,)).fetchone():
+            return False
+    files = upload_files(key)
+    directory = EXTRACTED / key
+    if any(path.is_symlink() or path.stat().st_mtime * 1000 >= cutoff for path in [directory, *files] if path.exists()):
+        return False
+    if directory.is_symlink():
+        return False
+    if directory.exists() and any(path.is_symlink() or path.stat().st_mtime * 1000 >= cutoff for path in directory.rglob("*")):
+        return False
+    # Cross-batch references can live inside HTML, CSS or player data.
+    for root in (EXTRACTED, RUNTIME_ROOT / "maintenance" / "history"):
+        for path in root.rglob("*"):
+            if directory in path.parents or path.suffix.lower() not in {".html",".htm",".js",".css",".json",".svg"}:
+                continue
+            if path.is_file() and key.encode() in path.read_bytes():
+                return False
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Audit and clean MineM runtime metadata")
-    parser.add_argument("--apply", action="store_true", help="Apply path migration and remove confirmed unreferenced runtime data")
+    parser.add_argument("--apply", action="store_true", help="Remove only unreferenced failed imports older than seven days")
     args = parser.parse_args()
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH if args.apply else DB_PATH.as_uri()+"?mode=ro", uri=not args.apply)
+    if args.apply:
+        conn.execute("begin immediate")
     conn.row_factory = sqlite3.Row
     upload_columns = {row[1] for row in conn.execute("pragma table_info(uploads)").fetchall()}
     has_content_hash = "content_hash" in upload_columns
@@ -110,7 +146,9 @@ def main() -> int:
             hash_updates.append({"id": row["id"], "contentHash": file_sha1(files[0])})
     removable_files = []
     removable_dirs = []
-    for upload in zero_uploads:
+    cutoff = int(time.time()*1000) - 7*86400000
+    eligible = [u for u in zero_uploads if eligible_batch(conn, u, cutoff)]
+    for upload in eligible:
         removable_files.extend(upload_files(upload["id"]))
         extract_dir = EXTRACTED / upload["id"]
         if extract_dir.is_dir() and extract_dir.resolve().is_relative_to(EXTRACTED.resolve()):
@@ -119,6 +157,7 @@ def main() -> int:
     payload = {
         "apply": args.apply,
         "pathUpdates": path_updates,
+        "eligibleFailedImports": [u["id"] for u in eligible],
         "zeroAssetUploads": [item["id"] for item in zero_uploads],
         "backupFiles": [path.name for path in backup_files],
         "contentHashUpdates": hash_updates,
@@ -128,38 +167,16 @@ def main() -> int:
     }
 
     if args.apply:
-        try:
-            with conn:
-                if not has_content_hash:
-                    conn.execute("alter table uploads add column content_hash text not null default ''")
-                    conn.execute("create index if not exists idx_uploads_content_hash on uploads(content_hash) where content_hash <> ''")
-                for update in path_updates:
-                    conn.execute(
-                        "update uploads set stored_path = ?, extract_path = ? where id = ?",
-                        (update["storedPath"], update["extractPath"], update["id"]),
-                    )
-                for update in hash_updates:
-                    conn.execute("update uploads set content_hash = ? where id = ?", (update["contentHash"], update["id"]))
-                conn.execute("update assets set tags = '' where trim(coalesce(tags, '')) <> ''")
-                conn.execute("update asset_history set tags = '' where trim(coalesce(tags, '')) <> ''")
-                for upload in zero_uploads:
-                    conn.execute("delete from import_tasks where upload_id = ?", (upload["id"],))
-                    conn.execute("delete from uploads where id = ?", (upload["id"],))
-            for path in removable_files:
-                path.unlink(missing_ok=True)
-            if backup_files:
-                archive = history_root(RUNTIME_ROOT) / "database-backups"
-                archive.mkdir(parents=True, exist_ok=True)
-                for path in backup_files:
-                    destination = archive / path.name
-                    if not destination.exists():
-                        path.rename(destination)
-            for path in removable_dirs:
-                shutil.rmtree(path)
-        finally:
-            conn.close()
-    else:
-        conn.close()
+        # Path/hash migration, tags and backups are separate from garbage collection.
+        with conn:
+            for upload in eligible:
+                conn.execute("delete from import_tasks where upload_id=? and status='failed'", (upload["id"],))
+                conn.execute("delete from uploads where id=?", (upload["id"],))
+        for path in removable_files:
+            path.unlink(missing_ok=True)
+        for path in removable_dirs:
+            shutil.rmtree(path)
+    conn.close()
 
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0

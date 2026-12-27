@@ -13,6 +13,7 @@ import hashlib
 import html
 import io
 import json
+import logging
 import mimetypes
 import os
 import queue
@@ -63,13 +64,15 @@ from minem.drive_fonts import localize_drive_fonts
 from minem.drive_import import DRIVE_DOWNLOAD_SECONDS, DRIVE_JOB_ID, DRIVE_QUEUE_SECONDS, MAX_DRIVE_LINKS, drive_import_queue, drive_worker_alive, parse_drive_folder_link, write_json_atomically
 from minem.config import MAX_UPLOAD_REQUEST_BYTES, MAX_ZIP_FILES, MAX_ZIP_TOTAL_BYTES
 from minem.offline_bundle import OfflineBundle, validate_offline_package
+from minem.export_storage import reclaim_export
 from minem.delivery import download_name, write_delivery_inventory
 from minem.hosted_deck_media import MEDIA_DIRECTORY
-from minem.native_deck import external_deck_base, read_native_deck, render_native_deck, resolve_deck_base
+from minem.native_deck import frame_metadata, external_deck_base, read_native_deck, render_native_deck, resolve_deck_base
 from minem.runtime_layout import history_root
 from minem.import_tasks import ImportTaskStore
 from minem.image_deck import prepare_image_deck
 from minem.spark_package import UNPACKAGED_ERROR, has_online_spark_storage, spark_package_root
+from minem import miaoda
 from minem.report_exports import ReportExportTaskStore
 from minem.lineage import (
     asset_lineage_details as build_asset_lineage_details,
@@ -155,6 +158,8 @@ TEMP_REPORT_TTL_MS = 60 * 60 * 1000
 TEMP_REPORT_STALE_MS = 15 * 1000
 TEMP_REPORT_SESSIONS = {}
 TEMP_REPORT_LOCK = threading.Lock()
+REPORT_COPY_LOCK = threading.Lock()
+REPORT_COPY_TASKS = {}
 INSTANCE_LOCK_HANDLE = None
 THUMBNAIL_REFRESH_QUEUE = queue.Queue()
 THUMBNAIL_REFRESH_ENQUEUED = set()
@@ -1372,6 +1377,8 @@ def generate_report_html_export(task_id, report, page_items, progress=None):
     filename = download_name(report["title"]) + ".zip"
     destination = output_dir / filename
     zip_report_export_directory(package_root, destination)
+    if task_id.startswith("export-"):
+        reclaim_export(package_root, destination)
     return destination, filename
 
 
@@ -1690,6 +1697,7 @@ def report_arrangement_payload(report_id):
             return slots_result
         controls = [slot["control_id"] for slot in slots_result["slots"] if slot.get("control")]
         native = native_control_frames(conn, controls)
+        cover_id = editable_cover_id(conn, report_id)
         row = conn.execute("select * from report_page_arrangements where report_id = ?", (report_id,)).fetchone()
     slots = [slot for slot in slots_result.get("slots", []) if slot.get("control")]
     if not slots:
@@ -1721,14 +1729,12 @@ def report_arrangement_payload(report_id):
             "thumbnailUrl": control.get("thumbnail_url") or "",
             "canvas": control.get("preview_meta"),
             "hidden": control_id in hidden_ids,
+            "editableCover": control_id == cover_id,
         }
         if frame := native.get(control_id):
-            deck = read_native_deck(frame[0])
-            live_cover = deck and (
-                (deck.external_runtime and (index == 1 or frame[1] == 1))
-                or re.search(r'<img\b[^>]*\bcover-art\b', deck.frames[frame[1] - 1][2], re.IGNORECASE)
-            )
-            if live_cover:
+            flags = frame_metadata(frame[0])
+            external, cover_art = flags[frame[1]-1] if 1 <= frame[1] <= len(flags) else (False, False)
+            if cover_art or (external and (index == 1 or frame[1] == 1)):
                 page["thumbnailFrameUrl"] = control_public_url(control_id) + "?cover=1"
         pages.append(page)
     return {
@@ -1823,8 +1829,7 @@ def native_control_frames(conn, control_ids):
             continue
         if not path.is_relative_to(batch):
             continue
-        deck = read_native_deck(path)
-        if deck and 1 <= index <= len(deck.frames):
+        if 1 <= index <= len(frame_metadata(path)):
             result[row["id"]] = (path, index)
     return result
 
@@ -1980,7 +1985,12 @@ def save_report_arrangement(report_id, payload, staged):
                 return {"ok": False, "error": "部分所选页面已不存在，请重新选择。"}
 
         removed = set(fields["removedPageIds"])
-        allowed = (existing.keys() | inserted.keys()) - removed
+        known = existing.keys() | inserted.keys()
+        if removed.intersection(new_ids) or removed.intersection(fields["pageOrder"]):
+            return {"ok": False, "error": "页面同时被移出和保留，请重新确认编排"}
+        if (set(fields["pageOrder"]) | set(fields["hiddenPageIds"]) | removed) - known:
+            return {"ok": False, "code": "ARRANGEMENT_CONFLICT", "error": "页面已被替换或移出，请刷新编排"}
+        allowed = known - removed
         order = list(dict.fromkeys(key for key in [*fields["pageOrder"], *known_ids, *new_ids] if key in allowed))
         hidden = [key for key in fields["hiddenPageIds"] if key in allowed]
         if not set(order).difference(hidden):
@@ -3349,19 +3359,6 @@ def refresh_upload_count(conn, upload_id):
     conn.execute("update uploads set asset_count = ? where id = ?", (count, upload_id))
 
 
-def cleanup_empty_created_upload(conn, upload_id):
-    if not upload_id or not str(upload_id).startswith("created-report-"):
-        return False
-    count = conn.execute("select count(*) from assets where upload_id = ?", (upload_id,)).fetchone()[0]
-    if count:
-        return False
-    conn.execute("delete from uploads where id = ?", (upload_id,))
-    upload_root = (EXTRACTED / upload_id).resolve()
-    if is_path_within(upload_root, EXTRACTED) and upload_root.exists():
-        shutil.rmtree(upload_root, ignore_errors=True)
-    return True
-
-
 def delete_asset_thumbnail(asset_id):
     if not is_safe_filename_stem(asset_id):
         return False
@@ -3944,8 +3941,8 @@ def write_report_cover(target_root, cover_id, cover_copy=None):
     return path.relative_to(target_root).as_posix()
 
 
-def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPORT_COVER, cover_copy=None):
-    if cover_id not in REPORT_COVER_IDS:
+def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPORT_COVER, cover_copy=None, *, source_report=None):
+    if cover_id not in REPORT_COVER_IDS and source_report is None:
         return {"ok": False, "error": "请选择可用的封面模板"}
     with db() as conn:
         placeholders = ", ".join("?" for _ in page_ids)
@@ -3970,13 +3967,20 @@ def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPOR
     try:
         target_root.mkdir()
         owns_directory = True
-        cover_path = write_report_cover(target_root, cover_id, cover_copy)
-        page_items.append({"title": "封面", "src": cover_path})
-        manifest_pages.append({"display_page": 1, "title": "封面", "control_path": cover_path})
+        cover_path = None
+        if source_report is None:
+            cover_path = write_report_cover(target_root, cover_id, cover_copy)
+            page_items.append({"title": "封面", "src": cover_path})
+            manifest_pages.append({"display_page": 1, "title": "封面", "control_path": cover_path})
         with db() as conn:
-            for number, control in enumerate(controls, 2):
+            for number, control in enumerate(controls, 1 if source_report else 2):
                 path = copy_control_as_report_page(control, target_root, number, conn=conn)
-                page_items.append({"title": control["title"], "code": control["asset_code"], "src": path})
+                if source_report and not cover_path:
+                    template = read_json_file((target_root / path).parent / "manifest.json").get("coverTemplate")
+                    if template in REPORT_COVER_IDS:
+                        cover_path, cover_id = path, template
+                if not source_report or not source_report["pages"][number - 1]["hidden"]:
+                    page_items.append({"title": control["title"], "code": control["asset_code"], "src": path})
                 manifest_pages.append({
                     "display_page": number, "title": control["title"], "control_asset_code": control["asset_code"],
                     "source_control_id": control["id"], "control_path": path,
@@ -3988,7 +3992,7 @@ def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPOR
             raise ValueError(f"页面素材缺少播放资源：{missing}" if missing else "页面素材的资源完整性检查未通过")
 
         report_file.write_text(report_viewer_html(title, page_items), encoding="utf-8")
-        usage = f"正文来源：{controls[0]['asset_code']}。"
+        usage = (f"复制自汇报：{source_report['code']}。" if source_report else f"正文来源：{controls[0]['asset_code']}。")
         if note:
             usage += f" 备注：{note}"
         with db() as conn:
@@ -3996,7 +4000,7 @@ def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPOR
             asset_code = next_asset_code(conn, "report", "report", "html")
             manifest = {
                 "asset_type": "report", "asset_code": asset_code, "title": title, "entry": "index.html",
-                "pages": manifest_pages, "cover_template": cover_id, "created_by": "MineM", "created_at": timestamp,
+                "pages": manifest_pages, "cover_template": cover_id, "cover_path": cover_path, "created_by": "MineM", "created_at": timestamp,
             }
             (target_root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             relative = runtime_record_path(target_root, RUNTIME_ROOT)
@@ -4016,6 +4020,12 @@ def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPOR
             )
             if len(page_ids) != len(manifest_pages):
                 raise ValueError("汇报页面登记不完整")
+            if source_report:
+                hidden = [page_id for page_id, source in zip(page_ids, source_report["pages"]) if source["hidden"]]
+                conn.execute(
+                    "insert into report_page_arrangements (report_id, page_order, hidden_page_ids, updated_by, updated_at) values (?, ?, ?, ?, ?)",
+                    (report_id, json.dumps(page_ids), json.dumps(hidden), "report-copy", timestamp),
+                )
             entry = validate_report_trusted_entry(conn, report_id, refresh=True)
             if not entry["ok"]:
                 raise ValueError("汇报入口检查未通过")
@@ -4028,21 +4038,115 @@ def create_report_from_pages(page_ids, title="", note="", cover_id=DEFAULT_REPOR
     with db() as conn:
         rows = conn.execute("select * from assets where upload_id = ?", (report_id,)).fetchall()
     by_id = {row["id"]: row for row in rows}
-    cover_page_id = page_ids[0]
-    try:
-        if generate_html_thumbnail(cover_page_id, target_root / cover_path, thumbnail_source_fingerprint(by_id[cover_page_id]), allow_text_fallback=False):
-            copy_report_thumbnail(cover_page_id, report_id, thumbnail_source_fingerprint(by_id[report_id]))
-    except OSError:
-        pass
-    for source, target_id in zip(controls, page_ids[1:]):
+    if source_report:
+        for source, target_id in zip(controls, page_ids):
+            try:
+                copy_report_thumbnail(source["id"], target_id, thumbnail_source_fingerprint(by_id[target_id]))
+            except OSError:
+                pass
+        first_visible = next(page_id for page_id, source in zip(page_ids, source_report["pages"]) if not source["hidden"])
         try:
-            copy_report_thumbnail(source["id"], target_id, thumbnail_source_fingerprint(by_id[target_id]))
+            copy_report_thumbnail(first_visible, report_id, thumbnail_source_fingerprint(by_id[report_id]))
         except OSError:
             pass
+    else:
+        cover_page_id = page_ids[0]
+        try:
+            if generate_html_thumbnail(cover_page_id, target_root / cover_path, thumbnail_source_fingerprint(by_id[cover_page_id]), allow_text_fallback=False):
+                copy_report_thumbnail(cover_page_id, report_id, thumbnail_source_fingerprint(by_id[report_id]))
+        except OSError:
+            pass
+        for source, target_id in zip(controls, page_ids[1:]):
+            try:
+                copy_report_thumbnail(source["id"], target_id, thumbnail_source_fingerprint(by_id[target_id]))
+            except OSError:
+                pass
     with db() as conn:
         asset = add_version_counts(conn, [by_id[report_id]])[0]
     asset["trustedEntry"] = entry
     return {"ok": True, "asset": asset, "url": preview_url}
+
+
+def start_report_copy(report_id):
+    arrangement = report_arrangement_payload(report_id)
+    if not arrangement.get("ok"):
+        return arrangement
+    pages = arrangement["pages"]
+    if not any(not page["hidden"] for page in pages):
+        return {"ok": False, "error": "汇报没有可播放的页面"}
+    with db() as conn:
+        source = conn.execute("select title, asset_code from assets where id=? and asset_type='report'", (report_id,)).fetchone()
+    if not source:
+        return {"ok": False, "error": "汇报不存在"}
+
+    def run():
+        try:
+            result = create_report_from_pages(
+                [page["id"] for page in pages], f"{clean_report_title(source['title'])}（副本）",
+                cover_id=None, source_report={"code": source["asset_code"], "pages": pages},
+            )
+        except Exception:
+            logging.exception("Report copy failed")
+            result = {"ok": False, "error": "复制汇报失败，请重试"}
+        with REPORT_COPY_LOCK:
+            REPORT_COPY_TASKS[task_id].update(result=result, finishedAt=now_ms())
+
+    with REPORT_COPY_LOCK:
+        cutoff = now_ms() - 60 * 60 * 1000
+        for key, task in list(REPORT_COPY_TASKS.items()):
+            if task["finishedAt"] and task["finishedAt"] < cutoff:
+                del REPORT_COPY_TASKS[key]
+            elif task["source"] == report_id and not task["finishedAt"]:
+                return {"ok": True, "taskId": key}
+        task_id = secrets.token_urlsafe(18)
+        REPORT_COPY_TASKS[task_id] = {"source": report_id, "finishedAt": 0, "result": None}
+    threading.Thread(target=run, name="report-copy", daemon=True).start()
+    return {"ok": True, "taskId": task_id}
+
+
+def interactive_cover_fields(document):
+    """Match the two text fields in the imported interactive cover's srcdoc."""
+    frame = re.search(r'<iframe\b[^>]*\bclass="[^"]*\bpage-art\b[^"]*"[^>]*\bsrcdoc="([^"]*)"', document)
+    if not frame:
+        return None
+    fields = list(re.finditer(
+        r'&lt;h2&gt;([^<]*)&lt;/h2&gt;\s*&lt;h1&gt;([^<]*)&lt;/h1&gt;'
+        r'(?=&lt;p&gt;[^<]*&lt;/p&gt;&lt;/div&gt;&lt;div id=&quot;brand&quot;&gt;)',
+        frame[1],
+    ))
+    if len(fields) != 1:
+        return None
+    field = fields[0]
+    return {
+        key: (html.unescape(html.unescape(field[index])),
+              frame.start(1) + field.start(index), frame.start(1) + field.end(index))
+        for index, key in enumerate(("coverSubtitle", "coverTitle"), 1)
+    }
+
+
+def editable_cover_id(conn, report_id):
+    report = conn.execute("select upload_id from assets where id=? and source_type='created-report'", (report_id,)).fetchone()
+    if not report:
+        return None
+    root = (EXTRACTED / report[0]).resolve()
+    if not root.is_relative_to(EXTRACTED.resolve()):
+        return None
+    manifest = read_json_file(root / "manifest.json")
+    if not isinstance(manifest, dict):
+        return None
+    relative = manifest.get("cover_path", "pages/page-01/index.html")
+    pages = manifest.get("pages")
+    if not relative and isinstance(pages, list) and pages and isinstance(pages[0], dict):
+        relative = pages[0].get("control_path")
+    row = conn.execute("""select a.id, a.source_path from report_page_slots s join assets a on a.id=s.control_id
+        where s.report_id=? and a.upload_id=? and a.source_path=?""", (report_id, report[0], relative)).fetchone()
+    if row:
+        path = (root / row[1]).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            template = read_json_file(path.parent / "manifest.json").get("coverTemplate")
+            if template in {"cover-1","cover-4"} or interactive_cover_fields(path.read_text(encoding="utf-8")):
+                return row[0]
+    return None
 
 
 def edit_report_cover(report_id, payload=None):
@@ -4052,22 +4156,27 @@ def edit_report_cover(report_id, payload=None):
         ).fetchone()
         if not report:
             return {"ok": False, "error": "这份汇报没有可编辑的 MineM 封面"}
-        path = (EXTRACTED / report["upload_id"] / "pages/page-01/index.html").resolve()
-        page = conn.execute(
-            """select a.* from report_page_slots s join assets a on a.id=s.control_id
-            where s.report_id=? and a.upload_id=? and a.source_path='pages/page-01/index.html'""",
-            (report_id, report["upload_id"]),
-        ).fetchone()
+        root = (EXTRACTED / report["upload_id"]).resolve()
+        if not root.is_relative_to(EXTRACTED.resolve()):
+            return {"ok": False, "error": "汇报素材目录无效"}
+        page = conn.execute("select * from assets where id=?", (editable_cover_id(conn, report_id),)).fetchone()
+    path = (root / page["source_path"]).resolve() if page else root
     if not page or not path.is_relative_to(EXTRACTED.resolve()) or not path.is_file():
         return {"ok": False, "error": "这份汇报没有可编辑的 MineM 封面"}
     cover_id = read_json_file(path.parent / "manifest.json").get("coverTemplate")
-    if cover_id not in {"cover-1", "cover-4"}:
-        return {"ok": False, "error": "这份汇报的封面模板不支持文字编辑"}
     document = path.read_text(encoding="utf-8")
+    interactive = None
+    if cover_id not in {"cover-1", "cover-4"}:
+        interactive = interactive_cover_fields(document)
+        if not interactive:
+            return {"ok": False, "error": "这份汇报的封面模板不支持文字编辑"}
+        cover_id = "interactive"
     if payload is None:
         copy = dict.fromkeys(REPORT_COVER_TEXT_FIELDS, "")
         metadata = re.search(r'<meta name="minem-cover-copy" content="([^"]*)">', document)
-        if metadata:
+        if interactive:
+            copy.update({key: field[0] for key, field in interactive.items()})
+        elif metadata:
             copy.update(json.loads(html.unescape(metadata[1])))
         else:
             legacy_text = document.partition('<div class="cover-text">')[2]
@@ -4087,13 +4196,132 @@ def edit_report_cover(report_id, payload=None):
             return {"ok": False, "error": str(error)}
         if not copy["coverTitle"]:
             return {"ok": False, "error": "请填写封面主标题"}
-        document, _ = render_report_cover(cover_id, copy)
+        if interactive:
+            for key, (_, start, end) in sorted(interactive.items(), key=lambda item: item[1][1], reverse=True):
+                text = html.escape(html.escape(copy[key], quote=False), quote=True)
+                document = document[:start] + text + document[end:]
+        else:
+            document, _ = render_report_cover(cover_id, copy)
         with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
             replacement = Path(temporary) / path.name
             replacement.write_text(document, encoding="utf-8")
             replacement.replace(path)
         enqueue_thumbnail_refresh(page["id"], path, thumbnail_source_fingerprint(dict(page)))
+        if interactive:
+            report_path = root / report["source_path"]
+            enqueue_thumbnail_refresh(report_id, report_path, thumbnail_source_fingerprint(dict(report)))
     return {"ok": True, "cover": {"coverTemplateId": cover_id, **copy}}
+
+
+def edit_report_page(report_id, page_id, payload=None):
+    from minem.page_edit import PageText, image_source
+
+    staged = []
+    try:
+        with db() as conn:
+            conn.execute("begin immediate")
+            report = conn.execute("select * from assets where id=? and asset_type='report'", (report_id,)).fetchone()
+            source = conn.execute(
+                """select a.* from report_page_slots s join assets a on a.id=s.control_id
+                   where s.report_id=? and a.id=? and a.asset_type='control'""", (report_id, page_id)
+            ).fetchone()
+            if not report or not source:
+                raise ValueError("找不到该汇报页面，请刷新编排")
+            if page_id == editable_cover_id(conn, report_id):
+                raise ValueError("请通过编排中的“编辑封面”修改此页，保留封面模板")
+            root = (EXTRACTED / report["upload_id"] / "page-copies" / secrets.token_hex(12)).resolve()
+            if not root.is_relative_to(EXTRACTED.resolve()):
+                raise ValueError("页面目录无效")
+            # Materialize the same single page the player uses, with local dependencies.
+            with tempfile.TemporaryDirectory() as temporary:
+                work = Path(temporary).resolve()
+                source_path = Path(source["source_path"])
+                parts = source_path.parts
+                if (source["upload_id"] == report["upload_id"] and len(parts) > 2
+                        and parts[0] == "page-copies" and re.fullmatch(r"[0-9a-f]{24}", parts[1])):
+                    previous = (EXTRACTED / report["upload_id"] / Path(*parts[:2])).resolve()
+                    if not previous.is_relative_to(EXTRACTED.resolve()):
+                        raise ValueError("页面目录无效")
+                    shutil.copytree(previous, work, dirs_exist_ok=True)
+                    path = work / Path(*parts[2:])
+                else:
+                    path = work / copy_control_as_report_page(source, work, conn=conn)
+                document = path.read_text(encoding="utf-8")
+                digest = file_hash(path)
+                parsed_page = PageText(document)
+                nodes = parsed_page.nodes
+                if payload is None:
+                    return {"ok": True, "revision": digest, "fields": [
+                        {"id": index, "text": node[2]} for index, node in enumerate(nodes)
+                    ], "images": [{"id": index, "name": node[2]} for index, node in enumerate(parsed_page.images)]}
+                changes = payload.get("changes", {})
+                images = payload.get("images", {})
+                if digest != payload.get("revision"):
+                    raise ValueError("页面已更新，请重新打开编辑")
+                if (not isinstance(changes, dict) or not isinstance(images, dict)
+                        or not (changes or images) or len(changes) > 100 or len(images) > 4):
+                    raise ValueError("请选择要修改的文字")
+                by_id = {str(index): node for index, node in enumerate(nodes)}
+                replacements = []
+                for key, value in changes.items():
+                    if key not in by_id or not isinstance(value, str) or len(value) > 4000:
+                        raise ValueError("文字修改无效")
+                    start, end, _, embedded = by_id[key]
+                    escaped = html.escape(value, quote=False)
+                    replacements.append((start, end, html.escape(escaped, quote=True) if embedded else escaped))
+                for key, value in images.items():
+                    by_image_id = {str(index): node for index, node in enumerate(parsed_page.images)}
+                    if key not in by_image_id:
+                        raise ValueError("图片位置无效")
+                    start, end, _, embedded = by_image_id[key]
+                    replacement = image_source(value)
+                    replacements.append((start, end, html.escape(replacement, quote=True) if embedded else replacement))
+                for start, end, value in sorted(replacements, reverse=True):
+                    document = document[:start] + value + document[end:]
+                path.write_text(document, encoding="utf-8")
+                validate_offline_package(work)
+                staged.append(root)
+                shutil.copytree(work, root)
+                target = root / path.relative_to(work)
+            upload_root = EXTRACTED / report["upload_id"]
+            relative = target.relative_to(upload_root.resolve()).as_posix()
+            timestamp = now_ms()
+            new_id = f"{report_id}-page-{root.name}"
+            insert_control_asset(
+                conn, asset_id=new_id, title=source["title"], usage="单页编辑，原页面 " + source["asset_code"],
+                tags=split_tags(source["tags"]), snippet=read_text_sample(target),
+                asset_code=next_asset_code(conn, "control", "page", "html"), source_type="created-report-page",
+                source_path=relative, preview_url=f"/extracted/{report['upload_id']}/{relative}",
+                upload_id=report["upload_id"], source_hash=f"owned-page:{root.name}:{file_hash(target)}",
+                created_at=timestamp,
+            )
+            conn.execute("update report_page_slots set control_id=?, updated_at=? where report_id=? and control_id=?",
+                         (new_id, timestamp, report_id, page_id))
+            arrangement = conn.execute("select * from report_page_arrangements where report_id=?", (report_id,)).fetchone()
+            if arrangement:
+                order, hidden = [
+                    json.dumps([new_id if key == page_id else key for key in json.loads(arrangement[field])])
+                    for field in ("page_order", "hidden_page_ids")
+                ]
+                conn.execute("""update report_page_arrangements set page_order=?, hidden_page_ids=?, updated_at=?
+                                where report_id=?""",
+                             (order, hidden, max(timestamp, arrangement["updated_at"] + 1), report_id))
+            else:
+                order = [row[0] for row in conn.execute(
+                    "select control_id from report_page_slots where report_id=? and control_id<>'' order by page_number",
+                    (report_id,))]
+                conn.execute("""insert into report_page_arrangements
+                    (report_id,page_order,hidden_page_ids,updated_by,updated_at) values (?,?,'[]','page-edit',?)""",
+                    (report_id, json.dumps(order), timestamp))
+            conn.execute("update assets set preview_url=?, updated_at=? where id=?",
+                         (report_public_url(report_id), timestamp, report_id))
+            refresh_upload_count(conn, report["upload_id"])
+    except (ValueError, OSError, sqlite3.Error) as error:
+        for directory in staged:
+            shutil.rmtree(directory, ignore_errors=True)
+        return {"ok": False, "error": str(error) if isinstance(error, ValueError) else "页面读取或保存失败"}
+    invalidate_stats_cache()
+    return {"ok": True, "pageId": new_id}
 
 
 def extracted_url_to_path(url):
@@ -4270,6 +4498,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        page_edit = re.fullmatch(r"/api/reports/([^/]+)/pages/([^/]+)/edit", parsed.path)
+        if page_edit:
+            result = edit_report_page(*(unquote(part) for part in page_edit.groups()))
+            self.send_json(result, 200 if result["ok"] else 400)
+            return
+
         if parsed.path == "/api/version":
             self.send_json({"ok": True, "release": PRODUCT_VERSION})
             return
@@ -4380,6 +4614,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(document, cache_control="no-store, max-age=0")
             return
 
+        if parsed.path.startswith("/api/report-copies/"):
+            task_id = parsed.path.removeprefix("/api/report-copies/")
+            with REPORT_COPY_LOCK:
+                task = REPORT_COPY_TASKS.get(task_id)
+                result = task["result"] if task else None
+            if task is None:
+                self.send_json({"ok": False, "error": "复制任务不存在"}, 404)
+            elif result is None:
+                self.send_json({"ok": True, "status": "running"})
+            else:
+                self.send_json({**result, "status": "completed" if result["ok"] else "failed"})
+            return
+
         if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/cover"):
             report_id = unquote(parsed.path.removeprefix("/api/reports/").removesuffix("/cover").strip("/"))
             result = edit_report_cover(report_id)
@@ -4410,6 +4657,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/assets/") and parsed.path.endswith("/versions"):
             asset_id = unquote(parsed.path.removeprefix("/api/assets/").removesuffix("/versions").strip("/"))
             with db() as conn:
+                conn.execute("begin immediate")
                 asset = conn.execute("select * from assets where id = ?", (asset_id,)).fetchone()
                 if not asset:
                     self.send_json({"ok": False, "error": "素材不存在"}, 404)
@@ -4657,6 +4905,45 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_post(self):
         parsed = urlparse(self.path)
+        page_edit = re.fullmatch(r"/api/reports/([^/]+)/pages/([^/]+)/edit", parsed.path)
+        if page_edit:
+            # Up to four 2 MB images encoded as data URIs, plus text edits.
+            payload = read_json_request(self.headers, self.rfile, max_bytes=16 * 1024 * 1024)
+            if not isinstance(payload, dict):
+                self.send_json({"ok": False, "error": "修改参数无效"}, 400)
+                return
+            result = edit_report_page(*(unquote(part) for part in page_edit.groups()), payload)
+            self.send_json(result, 200 if result["ok"] else 400)
+            return
+
+        if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/miaoda"):
+            host = self.headers.get("Host", "")
+            if (self.client_address[0] not in ("127.0.0.1", "::1")
+                    or host.split(":")[0] not in ("localhost", "127.0.0.1")
+                    or self.headers.get("Origin") != "http://" + host
+                    or self.headers.get("X-MineM-Publish") != "1"):
+                self.close_connection = True
+                self.send_json({"ok": False, "error": "请通过本机 MineM 地址发布"}, 403)
+                return
+            payload = read_json_request(self.headers, self.rfile)
+            rid = unquote(parsed.path.split("/")[3])
+            def prepare():
+                result, pages = report_public_page_items(rid)
+                if not result.get("ok") or not pages:
+                    raise ValueError("没有可发布的已确认页面")
+                if any(has_online_spark_storage(extracted_url_to_path(page.get("src"))) for page in pages):
+                    raise ValueError(UNPACKAGED_ERROR)
+                with db() as conn:
+                    report = conn.execute("select * from assets where id=? and asset_type='report'", (rid,)).fetchone()
+                task = "miaoda-" + secrets.token_hex(12)
+                archive, _ = generate_report_html_export(task, report, pages)
+                archive.unlink()
+                return REPORT_EXPORTS / task / "html/index.html", report["title"], len(pages)
+            try:
+                self.send_json(miaoda.request(DATA / "miaoda", rid, payload, prepare))
+            except ValueError as error:
+                self.send_json({"ok": False, "error": str(error)}, 400)
+            return
         if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/exports"):
             report_id = unquote(parsed.path.removeprefix("/api/reports/").removesuffix("/exports").strip("/"))
             if not report_id or "/" in report_id:
@@ -4913,6 +5200,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "task": created_task}, 202)
             return
 
+        if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/copy"):
+            report_id = unquote(parsed.path.removeprefix("/api/reports/").removesuffix("/copy").strip("/"))
+            result = start_report_copy(report_id)
+            self.send_json(result, 202 if result.get("ok") else 400)
+            return
+
         if parsed.path.startswith("/api/reports/") and parsed.path.endswith("/cover"):
             report_id = unquote(parsed.path.removeprefix("/api/reports/").removesuffix("/cover").strip("/"))
             payload = read_json_request(self.headers, self.rfile)
@@ -4986,6 +5279,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "缺少素材 ID"}, 400)
                 return
             with db() as conn:
+                conn.execute("begin immediate")
                 asset = conn.execute("select * from assets where id = ?", (asset_id,)).fetchone()
                 if not asset:
                     self.send_json({"ok": False, "error": "素材不存在"}, 404)
@@ -5012,15 +5306,28 @@ class Handler(BaseHTTPRequestHandler):
                         ).fetchall()
                         if row["report_id"] not in target_ids
                     )
-                removed_file = False
-                upload_ids = set()
+                if affected_report_ids:
+                    labels = [row[0] for row in conn.execute(
+                        "select asset_code from assets where id in (" + ",".join("?" for _ in affected_report_ids) + ")",
+                        tuple(affected_report_ids))]
+                    self.send_json({"ok": False, "error": "页面仍被汇报引用（含隐藏页或候选页），请先在编排中移出：" +
+                                    "、".join(labels[:5]), "reportIds": sorted(affected_report_ids)}, 409)
+                    return
                 for target in targets:
-                    removed_file = delete_library_file(target, conn) or removed_file
-                    removed_file = delete_asset_thumbnail(target["id"]) or removed_file
-                    if target["upload_id"]:
-                        upload_ids.add(target["upload_id"])
+                    if conn.execute("select 1 from report_page_normalizations n join report_page_slots s "
+                                    "on s.control_id=n.normalized_control_id where n.source_control_id=? limit 1",
+                                    (target["id"],)).fetchone():
+                        self.send_json({"ok": False, "error": "汇报中的适配页面仍依赖此原稿"}, 409)
+                        return
+                    if target["asset_type"] == "resource" and conn.execute(
+                        "select 1 from assets where upload_id=? and asset_type in ('control','report') limit 1",
+                        (target["upload_id"],)).fetchone():
+                        self.send_json({"ok": False, "error": "同批次仍有页面或汇报，无法确认该资源可以独立删除"}, 409)
+                        return
+                upload_ids = {target["upload_id"] for target in targets if target["upload_id"]}
+                removed_file = False
                 conn.executemany("delete from assets where id = ?", [(target["id"],) for target in targets])
-                delete_asset_history_files(conn, [target["id"] for target in targets])
+                # Keep history snapshots available for recovery and dependency checks.
                 conn.executemany("delete from report_page_slots where report_id = ?", [(target["id"],) for target in targets])
                 conn.executemany("delete from report_page_candidates where report_id = ?", [(target["id"],) for target in targets])
                 conn.executemany("delete from report_page_candidates where control_id = ?", [(target["id"],) for target in targets])
@@ -5028,12 +5335,19 @@ class Handler(BaseHTTPRequestHandler):
                     "update report_page_slots set control_id = '', status = 'planned', updated_at = ? where control_id = ?",
                     [(now_ms(), target["id"]) for target in targets],
                 )
+                conn.executemany("delete from report_page_arrangements where report_id=?", [(key,) for key in target_ids])
                 for upload_id in upload_ids:
                     refresh_upload_count(conn, upload_id)
-                    removed_file = cleanup_empty_created_upload(conn, upload_id) or removed_file
-                for report_id in affected_report_ids:
-                    if conn.execute("select 1 from assets where id = ? and asset_type = 'report'", (report_id,)).fetchone():
-                        validate_report_trusted_entry(conn, report_id, refresh=True)
+                # Finish catalog changes before removing files. Never remove a
+                # whole upload tree merely because its last record was deleted.
+                conn.commit()
+                for target in targets:
+                    try:
+                        if not conn.execute("select 1 from asset_history where asset_id=?", (target["id"],)).fetchone():
+                            removed_file = delete_library_file(target, conn) or removed_file
+                        removed_file = delete_asset_thumbnail(target["id"]) or removed_file
+                    except OSError:
+                        logging.exception("Deferred file cleanup for %s", target["id"])
                 invalidate_stats_cache()
             self.send_json({
                 "ok": True,

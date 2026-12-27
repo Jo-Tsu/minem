@@ -189,6 +189,7 @@ export type ReportExportTask = {
 };
 
 export type ReportArrangementPage = {
+  editableCover?: boolean;
   id: string;
   slotNumber: number;
   order: number;

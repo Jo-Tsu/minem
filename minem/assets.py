@@ -143,26 +143,24 @@ def list_assets_response(
         link_path = urlparse(search).path.strip()
         if link_path and link_path not in search_terms:
             search_terms.append(link_path)
-        match_fields = "asset_code like ? or title like ? or usage like ? or tags like ? or source_path like ? or preview_url like ? or upload_id like ?"
+        fields = ("asset_code", "title", "usage", "tags", "source_path", "preview_url", "upload_id")
+        match_fields = " or ".join(f"{{alias}}.{field} like ?" for field in fields)
         match_clause = " or ".join(f"({match_fields})" for _ in search_terms)
-        match_params = []
-        for term in search_terms:
-            like = f"%{term}%"
-            match_params.extend([like, like, like, like, like, like, like])
-        if include_versions:
-            where.append(f"({match_clause})")
+        match_params = [f"%{term}%" for term in search_terms for _ in fields]
+        direct_match = match_clause.format(alias="assets")
+        if not include_versions:
+            # An empty version group denotes a standalone asset, not a shared group.
+            version_match = match_clause.format(alias="matched")
+            direct_match += f"""
+                or (assets.version_group <> '' and exists (
+                    select 1 from assets matched
+                    where matched.version_group = assets.version_group
+                      and ({version_match})
+                ))
+            """
             params.extend(match_params)
-        else:
-            where.append(
-                f"""
-                exists (
-                  select 1 from assets matched
-                  where matched.version_group = assets.version_group
-                    and ({match_clause.replace('asset_', 'matched.asset_').replace(' title', ' matched.title').replace(' usage', ' matched.usage').replace(' tags', ' matched.tags').replace(' source_path', ' matched.source_path').replace(' preview_url', ' matched.preview_url').replace(' upload_id', ' matched.upload_id')})
-                )
-                """
-            )
-            params.extend(match_params)
+        where.append(f"({direct_match})")
+        params.extend(match_params)
     if not include_versions:
         where.append("version_parent_id = ''")
 
@@ -173,10 +171,14 @@ def list_assets_response(
         sql += where_sql
         count_sql += where_sql
     ordering = {"code": "assets.asset_code asc", "title": "assets.title collate nocase asc"}.get(sort, "activity_at desc, assets.created_at desc, assets.asset_code desc")
+    if search:
+        ordering = "(assets.asset_code = ? collate nocase) desc, " + ordering
     sql += f" order by {ordering}, assets.id desc"
 
     pagination_request = parse_pagination(query)
     total = conn.execute(count_sql, params).fetchone()[0]
+    if search:
+        params.append(search)
     if pagination_request:
         page, page_size = pagination_request
         offset = (page - 1) * page_size

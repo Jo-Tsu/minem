@@ -8,6 +8,9 @@ export const emptyCoverCopy: ReportCoverCopy = {
 };
 
 function coverFields(template: string): [keyof ReportCoverCopy, string, number][] {
+  if (template === "interactive") {
+    return [["coverTitle", "封面主标题", 48], ["coverSubtitle", "封面副标题", 80]];
+  }
   const left = template === "cover-1";
   return [
     ["coverTitle", "封面主标题", left ? 24 : 48],
@@ -29,7 +32,7 @@ export function CoverFields({ template, copy, change, busy }: {
   busy: boolean;
 }) {
   return <>
-    <p className="cover-layout-hint">{template === "cover-1" ? "左侧排版，署名、日期和小字位于标题下方。" : "居中排版，署名、日期和小字位于渐变主标题下方。"}</p>
+    <p className="cover-layout-hint">{template === "interactive" ? "文字会沿用原封面的布局与动画。" : template === "cover-1" ? "左侧排版，署名、日期和小字位于标题下方。" : "居中排版，署名、日期和小字位于渐变主标题下方。"}</p>
     {coverFields(template).map(([key, label, limit]) => <label className="import-field" key={key}>
       <span>{label}</span>
       <input required={key === "coverTitle"} value={copy[key]} maxLength={limit} disabled={busy}

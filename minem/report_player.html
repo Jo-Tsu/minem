@@ -13,9 +13,9 @@
     .canvas[aria-busy="true"]{pointer-events:none}
     .page-frame{position:absolute;inset:0;border:0;transform-origin:0 0;background:#050916}
     .page-frame[hidden]{display:block!important;visibility:hidden;pointer-events:none}
-    .controls,.tools{position:fixed;display:flex;align-items:center;gap:4px;padding:4px;border:1px solid #8396b761;border-radius:12px;background:#101a2bed}
+    .controls{position:fixed;display:flex;align-items:center;gap:4px;padding:4px;border:1px solid #8396b761;border-radius:12px;background:#101a2bed}
     .controls{left:50%;bottom:max(12px,env(safe-area-inset-bottom));transform:translateX(-50%)}
-    .tools{right:max(12px,env(safe-area-inset-right));top:max(12px,env(safe-area-inset-top))}
+    .page-tool svg{display:block;width:17px;height:17px;margin:auto}
     button,input{color:inherit;font:inherit}
     button{min-width:34px;min-height:34px;border:0;border-radius:8px;background:none;padding:0 8px;cursor:pointer}
     button:hover:not(:disabled){background:#293959}
@@ -29,7 +29,7 @@
     .loading-spinner{width:20px;height:20px;border:2px solid #8396b750;border-top-color:#d6e7ff;border-radius:50%;animation:loading-spin .8s linear infinite}
     @keyframes loading-spin{to{transform:rotate(360deg)}}
     @media(prefers-reduced-motion:reduce){.loading-spinner{animation:none}}
-    [hidden],html[data-embed] .tools,html[data-cover] :is(.controls,.tools){display:none!important}
+    [hidden],html[data-embed] .page-tool,html[data-cover] .controls,:fullscreen :is(.page-tool,.notice){display:none!important}
   </style>
 </head>
 <body>
@@ -44,11 +44,13 @@
       <form id="jump"><input id="page" aria-label="跳转到页码" inputmode="numeric" autocomplete="off"><span id="total"></span></form>
       <button type="button" id="next" aria-label="下一页" title="下一页（→ / 空格）">›</button>
       <button type="button" id="fullscreen" aria-label="全屏" title="全屏（F）">⛶</button>
+      <button type="button" id="copy" class="page-tool" aria-label="复制本页编号" title="复制本页编号">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+      </button>
+      <button type="button" id="reload" class="page-tool" aria-label="刷新" title="刷新">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5m5 0a8 8 0 1 0 0 5"/></svg>
+      </button>
     </nav>
-    <div class="tools" aria-label="页面工具">
-      <button type="button" id="copy">复制本页编号</button>
-      <button type="button" id="reload">刷新</button>
-    </div>
     <output class="notice" role="status" hidden></output>
   </main>
   <script type="application/json" id="player-data">{{DATA}}</script>
@@ -61,6 +63,7 @@
     const previous = document.querySelector("#previous");
     const next = document.querySelector("#next");
     const copy = document.querySelector("#copy");
+    const reload = document.querySelector("#reload");
     const fullscreen = document.querySelector("#fullscreen");
     const notice = document.querySelector(".notice");
     const loading = document.querySelector("#page-loading");
@@ -221,7 +224,7 @@
     function keyboard(event) {
       const key = event.key.toLowerCase();
       const field = event.target.closest?.("input,textarea,select,button,a,[contenteditable],video,audio");
-      const playerButton = field === previous || field === next || field === fullscreen;
+      const playerButton = field === previous || field === next || field === fullscreen || field === copy || field === reload;
       const navigationKey = ["arrowleft", "arrowright", "pageup", "pagedown", "home", "end", "f"].includes(key);
       if (event.defaultPrevented || (field && !(playerButton && navigationKey)) || event.altKey || event.ctrlKey || event.metaKey) return;
       if (key === "f") toggleFullscreen().catch(() => {});
@@ -236,7 +239,7 @@
 
     document.querySelector("#total").textContent = "/ " + pages.length;
     document.querySelector("#empty").hidden = Boolean(pages.length);
-    for (const bar of document.querySelectorAll(".controls,.tools")) bar.hidden = !pages.length;
+    document.querySelector(".controls").hidden = !pages.length;
     showPage(fromHash(), false);
     addEventListener("hashchange", () => showPage(fromHash(), false));
     addEventListener("resize", fitPage);
@@ -282,7 +285,7 @@
         noticeTimer = setTimeout(() => { notice.hidden = true; }, 1400);
       } catch { window.prompt("复制本页编号", code); }
     };
-    document.querySelector("#reload").onclick = () => {
+    reload.onclick = () => {
       const state = frames.get(index);
       if (!state) return;
       clearTimeout(preloadTimer);

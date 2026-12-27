@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
+import io
 import json
 import re
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urljoin
 
 
 HTML_SUFFIXES = {".html", ".htm"}
@@ -22,10 +25,19 @@ CSS_TOKENS = re.compile(
 MAX_REFERENCES = 20_000
 
 
+LAZY_MEDIA = ("data-pitch-src", "data-pitch-poster", "data-fallback-src", "data-src")
+
+
 class DependencyParser(HTMLParser):
-    def __init__(self):
+    def __init__(self, depth=0):
         super().__init__()
         self.base_href = ""
+        self.depth = depth
+        self.slide_key = ""
+        self.previews = {}
+        self.preview_data = []
+        self.in_preview = False
+        self.dialog_depth = 0
         self.references: list[tuple[str, str]] = []
         self._style_depth = 0
         self._style_chunks: list[str] = []
@@ -39,6 +51,20 @@ class DependencyParser(HTMLParser):
             self._style_depth += 1
         if tag == "base" and values.get("href"):
             self.base_href = values["href"]
+        if tag == "dialog":
+            self.dialog_depth += 1
+        if "slide" in (values.get("class") or "").split():
+            self.slide_key = values.get("data-slide-key") or ""
+        if tag == "iframe" and values.get("srcdoc"):
+            self.include_document(values["srcdoc"], "")
+        if tag == "iframe" and "partner-material-frame" in (values.get("class") or "").split() and values.get("data-src"):
+            self.previews[self.slide_key] = values["data-src"]
+        elif tag in {"img","iframe","video","source","audio"} and not self.dialog_depth:
+            for name in LAZY_MEDIA:
+                if values.get(name):
+                    self.references.append((name, values[name]))
+        if tag == "script" and values.get("id") == "pitch-material-previews" and values.get("data-encoding") == "gzip":
+            self.in_preview = True
         for name in ("src", "poster", "data-fs-src"):
             if values.get(name):
                 self.references.append((name, values[name]))
@@ -58,11 +84,29 @@ class DependencyParser(HTMLParser):
         if values.get("style"):
             self.references.extend(("css-url", value) for value in css_references(values["style"]))
 
+    def include_document(self, source, base):
+        if self.depth >= 5:
+            raise ValueError("内嵌页面层级过深，无法确认资源完整性")
+        child = DependencyParser(self.depth + 1)
+        child.feed(source)
+        child.close()
+        child.finish()
+        base = urljoin(base, child.base_href) if child.base_href else base
+        for kind, ref in child.references:
+            if not ref.startswith("#"):
+                self.references.append((kind, urljoin(base, ref) if base else ref))
+
     def handle_data(self, data):
+        if self.in_preview:
+            self.preview_data.append(data)
         if self._style_depth:
             self._style_chunks.append(data)
 
     def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_preview = False
+        if tag == "dialog":
+            self.dialog_depth = max(0, self.dialog_depth - 1)
         if tag.lower() != "style" or not self._style_depth:
             return
         self._style_depth -= 1
@@ -70,6 +114,25 @@ class DependencyParser(HTMLParser):
             self._flush_style()
 
     def finish(self):
+        if self.previews:
+            previews = {}
+            if self.preview_data:
+                payload = json.loads("".join(self.preview_data))
+                if not isinstance(payload, dict) or not isinstance(payload.get("gzip"), str):
+                    raise ValueError("内嵌预览包格式错误")
+                raw = base64.b64decode(payload["gzip"], validate=True)
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                    content = stream.read(32 * 1024**2 + 1)
+                if len(content) > 32 * 1024**2:
+                    raise ValueError("内嵌预览数据过大")
+                previews = json.loads(content)
+                if not isinstance(previews, dict) or not all(isinstance(value, str) for value in previews.values()):
+                    raise ValueError("内嵌预览页格式错误")
+            for key, base in self.previews.items():
+                if key in previews:
+                    self.include_document(previews[key], base)
+                else:
+                    self.references.append(("data-src", base))
         # Keep malformed-but-renderable HTML auditable when </style> is absent.
         if self._style_chunks:
             self._flush_style()
@@ -164,7 +227,7 @@ def audit_dependency_closure(root: Path, *, require_local=False) -> dict:
         path for path in root.rglob("*")
         if path.is_file()
         and path.suffix.lower() in HTML_SUFFIXES
-        and not any(part.startswith("_minem_") for part in path.relative_to(root).parts)
+        and (require_local or not any(part.startswith("_minem_") for part in path.relative_to(root).parts))
     ]
     queue = [(path, path) for path in entries]
     visited: set[Path] = set()

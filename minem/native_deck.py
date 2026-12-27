@@ -87,6 +87,25 @@ def read_native_deck(path: Path | None) -> NativeDeck | None:
     return _read_native_deck(path, (stat.st_mtime_ns, stat.st_size))
 
 
+@lru_cache(maxsize=2048)
+def _frame_metadata(path, stamp):
+    # A mixed report can contain dozens of multi-MB HTML shells. Keep only
+    # frame flags in the larger cache, not the HTML or scripts.
+    deck = _read_native_deck(path, stamp)
+    if not deck:
+        return ()
+    return tuple((deck.external_runtime, bool(re.search(r'<img\b[^>]*\bcover-art\b', frame, re.I)))
+                 for _, _, frame in deck.frames)
+
+
+def frame_metadata(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return ()
+    return _frame_metadata(path, (stat.st_mtime_ns, stat.st_size))
+
+
 def resolve_deck_base(deck: NativeDeck, source_url: str) -> str:
     return urljoin(source_url, deck.base_href) if deck.base_href else urljoin(source_url, ".")
 
@@ -113,6 +132,18 @@ def render_native_deck(deck: NativeDeck, numbers: list[int], base_href: str, *, 
             cursor = end
         pieces.append(source[cursor:])
         source = "".join(pieces)
+
+    # Legacy Pitch templates keep the full script shell after frame selection.
+    # Guard only their page-specific initializers, leaving other errors visible.
+    if 'id="pitch-material-previews"' in source:
+        source = source.replace("document.querySelector('.yh-expand').addEventListener(",
+                                "document.querySelector('.yh-expand')?.addEventListener(")
+        source = source.replace("""const s=document.querySelector('.slide[data-slide-key="foundation-five"]');""",
+                                """const s=document.querySelector('.slide[data-slide-key="foundation-five"]');if(!s)return;""")
+        source = source.replace("""const page=document.querySelector('.deck [data-slide-key="partner-store-opening-live"]');""",
+                                """const page=document.querySelector('.deck [data-slide-key="partner-store-opening-live"]');if(!page)return;""")
+        source = source.replace("""document.querySelector('.deck [data-slide-key="team-pmo-progress"]').closest('.slide-frame');""",
+                                """document.querySelector('.deck [data-slide-key="team-pmo-progress"]')?.closest('.slide-frame') || slideFrame;""")
 
     # Native replaceState must resolve slide hashes against the document URL
     # even when a source-provided <base> points at the author's Feishu app.

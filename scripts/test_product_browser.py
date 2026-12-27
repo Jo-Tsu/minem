@@ -246,7 +246,7 @@ class ProductBrowserChecks(unittest.TestCase):
         sound = "data:audio/wav;base64," + base64.b64encode(audio.getvalue()).decode()
         self.playback_requests = []
         self.pending_playback = []
-        pages = [{"title": f"Playback page {number}", "src": f"/playback-test/page-{number}.html"} for number in range(1, 7)]
+        pages = [{"title": f"Playback page {number}", "src": f"/playback-test/page-{number}.html", "code": f"CTRL-TEST-{number}"} for number in range(1, 7)]
         pages[1]["canvas"] = {"width": 800, "height": 1200}
         document = report_viewer_html("Playback test", pages)
 
@@ -282,14 +282,24 @@ class ProductBrowserChecks(unittest.TestCase):
 
     def test_fullscreen_player_reuses_previous_page(self):
         self.open_playback_fixture()
-        self.page.get_by_role("button", name="全屏", exact=True).click()
+        toolbar = self.page.get_by_role("navigation", name="播放控制")
+        copy = toolbar.get_by_role("button", name="复制本页编号")
+        refresh = toolbar.get_by_role("button", name="刷新")
+        copy.locator("svg").wait_for(state="visible")
+        refresh.locator("svg").wait_for(state="visible")
+        toolbar.get_by_role("button", name="全屏", exact=True).click()
         self.page.wait_for_function("Boolean(document.fullscreenElement)")
+        copy.wait_for(state="hidden")
+        refresh.wait_for(state="hidden")
         self.page.get_by_role("button", name="下一页", exact=True).click()
         self.playback_page(2).wait_for()
         self.assertEqual(self.page.frame_locator("iframe.deck-frame").locator("body").evaluate("() => [innerWidth, innerHeight]"), [800, 1200])
         self.page.get_by_role("button", name="上一页", exact=True).click()
         self.playback_page(1).wait_for()
         self.assertEqual(self.playback_requests.count(1), 1, "Returning to the previous page must reuse its loaded document")
+        toolbar.get_by_role("button", name="退出全屏", exact=True).click()
+        copy.wait_for(state="visible")
+        refresh.wait_for(state="visible")
 
     def test_player_keeps_page_visible_until_next_page_is_loaded(self):
         self.open_playback_fixture(delayed_image=True)
@@ -521,6 +531,37 @@ class ProductBrowserChecks(unittest.TestCase):
         self.page.get_by_role("button", name="确认编排", exact=True).click()
         self.wait_arrangement_saved()
 
+    def test_arrangement_moves_selected_pages_using_original_page_numbers(self):
+        source_pages = [*self.pages, self.import_page("Batch arrangement extra page")]
+        self.report = self.api.post("/api/reports", data={"title": "Batch arrangement report", "pageIds": source_pages}).json()["asset"]
+        path = "/api/reports/" + self.report["id"] + "/arrangement"
+        original = self.api.get(path).json()["pages"]
+        self.assertEqual(len(original), 4)
+        self.open_arrangement()
+        cards = self.page.locator(".arrangement-page")
+        title_order = lambda: cards.locator(".arrangement-copy strong").all_text_contents()
+
+        self.assertTrue(self.page.get_by_role("button", name="批量调整顺序").is_disabled())
+        cards.nth(2).locator(".arrangement-actions").get_by_role("checkbox").check()
+        cards.nth(0).get_by_role("checkbox").check()
+        target = self.page.get_by_role("combobox", name="移到原第几页后")
+        self.assertNotIn(original[2]["id"], target.locator("option").evaluate_all("options => options.map(option => option.value)"))
+        target.select_option(original[3]["id"])
+        self.page.get_by_role("button", name="批量调整顺序").click()
+        self.assertEqual(title_order(), [original[i]["title"] for i in (1, 3, 0, 2)])
+
+        self.assertIn("原第 2 页", target.locator(f'option[value="{original[1]["id"]}"]').text_content())
+        cards.nth(2).drag_to(cards.nth(0))
+        self.assertEqual(title_order(), [original[i]["title"] for i in (0, 2, 1, 3)])
+        target.select_option(original[3]["id"])
+        self.page.get_by_role("button", name="批量调整顺序").click()
+        self.page.get_by_role("button", name="确认编排", exact=True).click()
+        self.wait_arrangement_saved()
+        saved = self.api.get(path).json()["pages"]
+        self.assertEqual([row["id"] for row in saved], [original[i]["id"] for i in (1, 3, 0, 2)])
+        self.assertEqual(self.page.get_by_role("checkbox", checked=True).count(), 0)
+        self.assertEqual(self.errors, [])
+
     def test_arrangement_picker_blocks_existing_pages(self):
         self.open_arrangement()
         path = "/api/reports/" + self.report["id"] + "/arrangement"
@@ -537,6 +578,9 @@ class ProductBrowserChecks(unittest.TestCase):
         card.wait_for()
         self.assertTrue(card.is_disabled())
         source = self.api.get("/api/assets/" + self.pages[0]).json()["asset"]
+        search = self.page.get_by_placeholder("搜索页面素材")
+        search.fill(source["asset_code"])
+        search.press("Enter")
         self.page.locator(".page-picker-card").filter(has_text=source["asset_code"]).click()
         self.page.get_by_role("button", name="插入所选页面", exact=True).click()
         self.page.get_by_role("button", name="确认编排", exact=True).click()
@@ -551,6 +595,46 @@ class ProductBrowserChecks(unittest.TestCase):
         self.page.get_by_role("button", name="返回汇报", exact=True).click()
         self.page.get_by_role("button", name="放弃修改", exact=True).click()
         self.assertFalse(any(page["hidden"] for page in self.api.get(path).json()["pages"]))
+
+    def test_picker_remembers_searches_and_undo_removal(self):
+        self.open_arrangement()
+        button = lambda label: self.page.get_by_role("button", name=label, exact=True)
+        path = "/api/reports/"+self.report["id"]+"/arrangement"
+        last = self.api.get(path).json()["pages"][-1]
+        button("从当前汇报移出").last.click()
+        button("插入页面").click()
+        search = self.page.get_by_placeholder("搜索页面素材")
+        for code in [last["code"], *(self.api.get("/api/assets/"+p).json()["asset"]["asset_code"] for p in self.pages)]:
+            search.fill(code)
+            with self.page.expect_response(lambda r: "/api/assets?" in r.url and code in r.url):
+                search.press("Enter")
+            self.page.get_by_text("正在加载…",exact=True).first.wait_for(state="hidden")
+            self.page.locator(".page-picker-card").filter(has_text=code).click()
+        button("插入所选页面").click()
+        self.assertEqual(self.page.locator(".arrangement-page").count(),5)
+        button("确认编排").click()
+        self.wait_arrangement_saved()
+        pages = self.api.get(path).json()["pages"]
+        self.assertEqual(len(pages),5)
+        self.assertEqual(pages[2]["id"], last["id"])
+
+    def test_protect_referenced_pages_and_first_revision(self):
+        base = "/api/reports/" + self.report["id"]
+        before = self.api.get(base+"/arrangement").json()
+        cover, body, last = before["pages"]
+        self.assertTrue(cover["editableCover"])
+        self.assertFalse(self.api.post(base+"/pages/"+cover["id"]+"/edit", data={}).ok)
+        url = base+"/pages/"+body["id"]+"/edit"
+        fields = self.api.get(url).json()
+        self.assertTrue(fields.get("ok"),fields)
+        result = self.api.post(url, data={"changes":{"0":"New text"},"revision":fields["revision"]})
+        self.assertTrue(result.ok, result.text())
+        stale = self.api.post(base+"/arrangement",data={"expectedUpdatedAt":before["updatedAt"],"hiddenPageIds":[body["id"]]})
+        self.assertEqual(stale.json()["code"],"ARRANGEMENT_CONFLICT")
+        self.assertTrue(self.api.post(base+"/arrangement",data={"hiddenPageIds":[last["id"]]}).ok)
+        for key in [cover["id"],last["id"]]:
+            self.assertEqual(self.api.delete("/api/assets/"+key).status,409)
+        self.assertEqual(len(self.api.get(base+"/arrangement").json()["pages"]),3)
 
     def test_stale_arrangement_save_is_rejected(self):
         self.open_arrangement()

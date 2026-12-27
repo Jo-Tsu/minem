@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
@@ -73,6 +74,33 @@ class AssetSafetyChecks(unittest.TestCase):
                 return response.status, json.load(response)
         except HTTPError as error:
             return error.code, json.load(error)
+
+    def test_asset_search_isolates_standalone_pages_and_preserves_versions(self):
+        with server.db() as conn:
+            conn.executemany(
+                """insert into assets(id,title,asset_type,asset_code,preview_url,
+                   version_group,version_parent_id,created_at,updated_at)
+                   values(?,?,'control',?,?,?, ?,1,1)""",
+                [
+                    ("target", "关键数据巡检", "CTRL-PAGE-436", "/extracted/target/index.html", "", ""),
+                    ("unrelated", "无关素材", "CTRL-PAGE-437", "/extracted/unrelated/index.html", "", ""),
+                    ("older", "旧版巡检", "CTRL-PAGE-433", "/extracted/older/index.html", "linked", "linked"),
+                ],
+            )
+
+        def search(term, **options):
+            host, port = self.http.server_address
+            query = urlencode(dict(q=term, type="control", view="list", page=1, page_size=20, **options))
+            with urlopen(f"http://{host}:{port}/api/assets?{query}", timeout=5) as response:
+                data = json.load(response)
+            return [asset["id"] for asset in data["assets"]], data["pagination"]["total"]
+
+        for term in ("CTRL-PAGE-436", "关键数据", "http://127.0.0.1:8790/extracted/target/index.html#1"):
+            with self.subTest(term=term):
+                self.assertEqual(search(term), (["target"], 1))
+        self.assertEqual(search("CTRL-PAGE-433"), (["linked"], 1))
+        self.assertEqual(search("CTRL-PAGE-433", include_versions=1), (["older"], 1))
+        self.assertEqual(search("找不到的页面"), ([], 0))
 
     def test_thumbnail_deletion_cannot_leave_thumbnail_directory(self):
         thumbnails = self.root / "thumbnails"

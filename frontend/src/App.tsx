@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Clipboard,
+  Copy,
   Check,
   Download,
   Eye,
@@ -35,6 +36,7 @@ import type { ImportMode } from "./components/ImportWidgets";
 import { Workbench } from "./components/Workbench";
 import { ReportCoverEditor } from "./components/ReportCoverEditor";
 import { ReportDialog } from "./components/ReportDialog";
+import { MiaodaDialog } from "./components/MiaodaDialog";
 import { ReportExportDialog } from "./components/ReportExportDialog";
 import type {
   Asset,
@@ -815,6 +817,13 @@ function App() {
             controlRole={controlRole}
             setControlRole={setControlRole}
             openAsset={openAsset}
+            onReportCopied={(asset) => {
+              setSelectedAsset(null);
+              setArrangementAsset(asset);
+              window.history.pushState({}, "", `?arrange=${encodeURIComponent(asset.id)}`);
+              showToast("汇报副本已创建");
+              void Promise.all([loadAssets(1), loadStats()]);
+            }}
             renameAsset={renameAsset}
 
             selectedControlIds={selectedControlIds}
@@ -902,6 +911,7 @@ function AssetLibrary(props: {
   controlRole: string;
   setControlRole: (role: string) => void;
   openAsset: (id: string) => Promise<void>;
+  onReportCopied: (asset: Asset) => void;
   renameAsset: (asset: Asset) => Promise<void>;
   selectedControlIds: Set<string>;
   selectedResourceIds: Set<string>;
@@ -994,6 +1004,7 @@ function AssetLibrary(props: {
               index={index}
               openAsset={openAsset}
               onRename={renameAsset}
+              onReportCopied={props.onReportCopied}
 
               selected={assetType === "control" ? selectedControlIds.has(asset.id) : selectedResourceIds.has(asset.id)}
               selectable={assetType === "control" || assetType === "resource"}
@@ -1012,6 +1023,7 @@ function AssetCard({
   index,
   openAsset,
   onRename,
+  onReportCopied,
   selected = false,
   selectable = false,
   onToggleSelect
@@ -1020,10 +1032,33 @@ function AssetCard({
   index: number;
   openAsset: (id: string) => Promise<void>;
   onRename: (asset: Asset) => Promise<void>;
+  onReportCopied: (asset: Asset) => void;
   selected?: boolean;
   selectable?: boolean;
   onToggleSelect?: (assetId: string) => void;
 }) {
+  const [copying, setCopying] = useState(false);
+  const [copyError, setCopyError] = useState("");
+  const copyPending = useRef(false);
+  const copyReport = async () => {
+    if (copyPending.current) return;
+    copyPending.current = true;
+    setCopying(true);
+    setCopyError("");
+    try {
+      const started = await api.startReportCopy(asset.id);
+      if (started.ok === false) { setCopyError(started.error || "复制失败，请重试"); return; }
+      while (true) {
+        const result = await api.reportCopy(started.taskId);
+        if (result.ok === false) { setCopyError(result.error || "复制失败，请重试"); return; }
+        if (result.status === "completed") { onReportCopied(result.asset); return; }
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 750));
+      }
+    } finally {
+      copyPending.current = false;
+      setCopying(false);
+    }
+  };
   if (asset.asset_type === "resource") {
     return (
       <article className={classNames("resource-card asset-card", selected && "is-selected")}>
@@ -1082,11 +1117,17 @@ function AssetCard({
           {asset.versionCount > 1 ? <em>版本 {asset.versionCount}</em> : null}
         </div>
         <div className="card-actions">
+          {asset.asset_type === "report" && <button className="card-action is-muted" type="button"
+            aria-label={copying ? "复制中" : "复制汇报"} title={copying ? "复制中" : "复制汇报"} disabled={copying}
+            onClick={() => void copyReport()}>
+            {copying ? <><Loader2 className="spin" size={16} /><span role="status">复制中</span></> : <Copy size={16} />}
+          </button>}
           <button className="card-action is-muted rename-action" type="button" title={`重命名：${asset.title}`} aria-label={`重命名：${asset.title}`} onClick={() => void onRename(asset)}>
             <Pencil size={16} />
           </button>
         </div>
       </div>
+      {copyError && <p className="error-text report-copy-error" role="alert">{copyError}</p>}
     </article>
   );
 }
@@ -1193,6 +1234,7 @@ function AssetModal({ asset, lineage, setLineage, close, copyText, refreshAsset,
   openArrangement: (asset: Asset) => void;
 }) {
   const [previewRefreshKey, setPreviewRefreshKey] = useState(0);
+  const [miaodaOpen, setMiaodaOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [versions, setVersions] = useState<Asset[]>([]);
   const [activeAsset, setActiveAsset] = useState(asset);
@@ -1244,6 +1286,7 @@ function AssetModal({ asset, lineage, setLineage, close, copyText, refreshAsset,
               <div>
                 {activeAsset.asset_type === "report" ? <button type="button" onClick={() => openArrangement(activeAsset)}><Grid2X2 size={14} />编排</button> : null}
                 {activeAsset.asset_type === "report" ? <button type="button" onClick={() => setExportOpen(true)}><Download size={14} />导出</button> : null}
+                {activeAsset.asset_type === "report" ? <button type="button" onClick={() => setMiaodaOpen(true)}><Link size={14} />发布到妙搭</button> : null}
                 <button type="button" onClick={() => void renameAsset(activeAsset)}><Pencil size={14} />重命名</button>
                 {activeAsset.preview_url ? <a href={absoluteUrl(activeAsset.preview_url)} target="_blank" rel="noreferrer"><Link size={14} />打开链接</a> : null}
                 <button type="button" onClick={() => void copyText(activeAsset.asset_code, "已复制素材 ID")}><Clipboard size={14} />复制 ID</button>
@@ -1275,6 +1318,7 @@ function AssetModal({ asset, lineage, setLineage, close, copyText, refreshAsset,
         </div>
         {lineage ? <LineageDrawer lineage={lineage} setLineage={setLineage} /> : null}
       </section>
+      {miaodaOpen ? <MiaodaDialog key={activeAsset.id} asset={activeAsset} close={() => setMiaodaOpen(false)} /> : null}
       {exportOpen ? <ReportExportDialog asset={activeAsset} close={() => setExportOpen(false)} /> : null}
     </div>
   );
@@ -1293,14 +1337,17 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
   const [coverEditorOpen, setCoverEditorOpen] = useState(false);
   const [arrangement, setArrangement] = useState<ReportArrangement | null>(null);
   const [draggedId, setDraggedId] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [moveAfterId, setMoveAfterId] = useState("");
   const [busy, setBusy] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerAssets, setPickerAssets] = useState<Asset[]>([]);
+  const [expandedPickerGroups, setExpandedPickerGroups] = useState<Set<string>>(() => new Set());
   const [pickerPage, setPickerPage] = useState(0);
   const [pickerHasNext, setPickerHasNext] = useState(true);
   const [pickerLoading, setPickerLoading] = useState(false);
   const [pickerQuery, setPickerQuery] = useState("");
-  const [pickedIds, setPickedIds] = useState<Set<string>>(() => new Set());
+  const [pickedIds, setPickedIds] = useState<Map<string, Asset>>(() => new Map());
   const [insertedIds, setInsertedIds] = useState<string[]>([]);
   const [removedIds, setRemovedIds] = useState<string[]>([]);
   const [confirmClose, setConfirmClose] = useState(false);
@@ -1318,6 +1365,10 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
     });
   }, [asset.id, showToast]);
   const dirty = Boolean(arrangement && (insertedIds.length || removedIds.length || JSON.stringify(arrangement.pages.map((page) => [page.id, page.hidden])) !== original.current));
+  const moveTargets = (arrangement?.pages ?? [])
+    .filter((page) => !selectedIds.has(page.id) && !insertedIds.includes(page.id))
+    .sort((left, right) => left.order - right.order);
+  const moveTarget = moveTargets.find((page) => page.id === moveAfterId);
   const pendingThumbnailIds = arrangement?.pages.filter((page) => !page.thumbnailUrl).map((page) => page.id).join("\n") || "";
   useEffect(() => {
     if (!pendingThumbnailIds || busy) return;
@@ -1356,15 +1407,40 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
     }
   };
   const closePicker = () => { ++pickerRequest.current; pickerPending.current = false; setPickerLoading(false); setPickerOpen(false); };
-  const openPicker = () => { setPickerOpen(true); setPickedIds(new Set()); setPickerAssets([]); setPickerPage(0); setPickerHasNext(true); void loadPicker(1, true); };
+  const openPicker = () => { setPickerOpen(true); setPickedIds(new Map()); setExpandedPickerGroups(new Set()); setPickerAssets([]); setPickerPage(0); setPickerHasNext(true); void loadPicker(1, true); };
+  const pickerGroups = new Map<string, Asset[]>();
+  for (const item of pickerAssets) {
+    const title = item.title.normalize("NFKC").trim()
+      .replace(/^\d{1,3}\s*(?:[.、·：:]\s*|\s+)/u, "").replace(/\s+/gu, " ");
+    const key = title.length >= 6 && !/^第\s*\d+\s*页$/u.test(title)
+      ? `title:${title}` : `asset:${item.id}`;
+    const group = pickerGroups.get(key) ?? [];
+    group.push(item);
+    pickerGroups.set(key, group);
+  }
+  const arrangedPickerIds = new Set(arrangement?.pages.map((page) => page.id));
+  const pickerCard = (item: Asset) => <button key={item.id} type="button"
+    className={classNames("page-picker-card", pickedIds.has(item.id) && "is-selected")}
+    aria-pressed={pickedIds.has(item.id)} disabled={!item.preview_url || arrangedPickerIds.has(item.id)}
+    onClick={() => setPickedIds((current) => {
+      const next = new Map(current);
+      next.has(item.id) ? next.delete(item.id) : next.set(item.id, item);
+      return next;
+    })}>
+    <div className="page-picker-thumb"><PageThumbnail url={item.thumbnail_url} title={item.title} /></div>
+    <span>{item.title}</span>
+    <small>{item.asset_code}{arrangedPickerIds.has(item.id) ? " · 已在汇报中" : ""}</small>
+  </button>;
   const insertPicked = () => {
     if (!arrangement || !pickedIds.size) return;
-    const inserted = pickerAssets.filter((item) => pickedIds.has(item.id) && item.preview_url && !arrangement.pages.some((page) => page.id === item.id)).map((item, index) => ({
+    const inserted = Array.from(pickedIds.values()).filter((item) => item.preview_url && !arrangement.pages.some((page) => page.id === item.id)).map((item, index) => ({
       id: item.id, slotNumber: 0, order: arrangement.pages.length + index + 1, title: item.title, code: item.asset_code,
       previewUrl: item.preview_url, thumbnailUrl: item.thumbnail_url || "", canvas: item.preview_meta, hidden: false
     }));
     setArrangement({ ...arrangement, pages: [...arrangement.pages, ...inserted] });
-    setInsertedIds((current) => [...current, ...inserted.map((item) => item.id)]);
+    const restored = new Set(inserted.filter(item => removedIds.includes(item.id)).map(item => item.id));
+    setRemovedIds(current => current.filter(id => !restored.has(id)));
+    setInsertedIds(current => [...current, ...inserted.map(item => item.id).filter(id => !restored.has(id))]);
     closePicker();
   };
   const confirm = async (showSuccess = true): Promise<boolean> => {
@@ -1380,6 +1456,8 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
       // The successful POST is already committed. Keep its version even when
       // a later preview check fails, so another edit can be saved safely.
       setArrangement(data);
+      setSelectedIds(new Set());
+      setMoveAfterId("");
       setInsertedIds([]);
       setRemovedIds([]);
       original.current = JSON.stringify(data.pages.map((page) => [page.id, page.hidden]));
@@ -1410,16 +1488,33 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
     }
   };
 
-  const move = (targetId: string) => {
-    if (!arrangement || !draggedId || draggedId === targetId) return;
-    const pages = [...arrangement.pages];
-    const from = pages.findIndex((page) => page.id === draggedId);
-    const to = pages.findIndex((page) => page.id === targetId);
-    if (from < 0 || to < 0) return;
-    const [item] = pages.splice(from, 1);
-    pages.splice(to, 0, item);
+  const toggleSelection = (id: string) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    if (moveAfterId === id) setMoveAfterId("");
+  };
+  const movePages = (ids: Set<string>, targetId: string, after: boolean) => {
+    if (busy || !ids.size || ids.has(targetId)) return;
+    setArrangement((current) => {
+      if (!current) return current;
+      const moving = current.pages.filter((page) => ids.has(page.id));
+      const remaining = current.pages.filter((page) => !ids.has(page.id));
+      const target = remaining.findIndex((page) => page.id === targetId);
+      if (!moving.length || target < 0) return current;
+      remaining.splice(target + Number(after), 0, ...moving);
+      return { ...current, pages: remaining };
+    });
+  };
+  const dropPage = (targetId: string) => {
     setDraggedId("");
-    setArrangement({ ...arrangement, pages });
+    if (!arrangement || !draggedId) return;
+    const from = arrangement.pages.findIndex((page) => page.id === draggedId);
+    const to = arrangement.pages.findIndex((page) => page.id === targetId);
+    movePages(selectedIds.has(draggedId) ? selectedIds : new Set([draggedId]), targetId, from < to);
   };
   const removePage = (pageId: string) => {
     if (!arrangement || arrangement.pages.length <= 1) {
@@ -1427,6 +1522,8 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
       return;
     }
     setArrangement({ ...arrangement, pages: arrangement.pages.filter((page) => page.id !== pageId) });
+    setSelectedIds((current) => new Set([...current].filter((id) => id !== pageId)));
+    if (moveAfterId === pageId) setMoveAfterId("");
     if (insertedIds.includes(pageId)) {
       setInsertedIds((current) => current.filter((id) => id !== pageId));
     } else {
@@ -1435,15 +1532,28 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
   };
   const requestClose = () => dirty ? setConfirmClose(true) : close();
   return <section className="arrangement-workspace" aria-label="汇报页面编排">
-    <header className="arrangement-toolbar"><div><button className="icon-btn" title="返回汇报" aria-label="返回汇报" type="button" disabled={busy} onClick={requestClose}><ChevronRight className="back-icon" size={18} /></button><code>页面编排</code><h2>{asset.title}</h2></div><div className="modal-actions"><button className="secondary" type="button" disabled={busy} onClick={openPicker}><Plus size={16} />插入页面</button>{asset.source_type === "created-report" && <button className="secondary" type="button" disabled={busy} onClick={() => setCoverEditorOpen(true)}>编辑封面</button>}<button className="primary" type="button" disabled={!dirty || busy} onClick={() => void confirm()}>{busy ? <Loader2 className="spin" size={16} /> : <Check size={16} />}{busy ? "正在生效" : "确认编排"}</button></div></header>
+    <header className="arrangement-toolbar"><div><button className="icon-btn" title="返回汇报" aria-label="返回汇报" type="button" disabled={busy} onClick={requestClose}><ChevronRight className="back-icon" size={18} /></button><code>页面编排</code><h2>{asset.title}</h2></div><div className="modal-actions"><div className="arrangement-batch">{selectedIds.size > 0 && <>
+      <span role="status">已选 {selectedIds.size} 页</span>
+      <select aria-label="移到原第几页后" disabled={busy || !moveTargets.length} value={moveTarget?.id ?? ""} onChange={(event) => setMoveAfterId(event.target.value)}>
+        <option value="">{moveTargets.length ? "选择原页码" : "没有可用的目标页"}</option>
+        {moveTargets.map((page) => <option key={page.id} value={page.id}>原第 {page.order} 页 · {page.title}</option>)}
+      </select>
+      <button className="secondary" type="button" disabled={busy} onClick={() => { setSelectedIds(new Set()); setMoveAfterId(""); }}>取消选择</button>
+    </>}
+      <button className="secondary" type="button" title={selectedIds.size ? "将选中的页面移到目标原页码之后" : "先勾选要调整的页面"} disabled={busy || !selectedIds.size || !moveTarget} onClick={() => moveTarget && movePages(selectedIds, moveTarget.id, true)}>批量调整顺序</button>
+    </div><button className="secondary" type="button" disabled={busy} onClick={openPicker}><Plus size={16} />插入页面</button>{arrangement?.pages.some(page => page.editableCover) && <button className="secondary" type="button" disabled={busy} onClick={() => setCoverEditorOpen(true)}>编辑封面</button>}<button className="primary" type="button" disabled={!dirty || busy} onClick={() => void confirm()}>{busy ? <Loader2 className="spin" size={16} /> : <Check size={16} />}{busy ? "正在生效" : "确认编排"}</button></div></header>
     <div className="arrangement-content">
       <div className="arrangement-save-status" role="status">{busy ? "正在保存，请稍候…" : dirty ? "有未保存的修改" : "当前编排已保存，可继续修改"}</div>
       {saveError ? <p className="arrangement-save-error error-text" role="alert">{saveError}</p> : null}
       <div className="arrangement-grid arrangement-workspace-grid">
-      {!arrangement ? <div className="empty-state">正在加载页面…</div> : arrangement.pages.map((page, index) => <article key={`${page.id}-${index}`} className={classNames("arrangement-page", page.hidden && "is-hidden")} draggable={!busy} onDragStart={() => setDraggedId(page.id)} onDragOver={(event) => event.preventDefault()} onDrop={() => move(page.id)}>
+      {!arrangement ? <div className="empty-state">正在加载页面…</div> : arrangement.pages.map((page, index) => <article key={page.id} className={classNames("arrangement-page", page.hidden && "is-hidden", selectedIds.has(page.id) && "is-selected")} draggable={!busy}
+          onDragStart={(event) => { event.dataTransfer.setData("text/plain", page.id); event.dataTransfer.effectAllowed = "move"; setDraggedId(page.id); }}
+          onDragEnd={() => setDraggedId("")}
+          onDragOver={(event) => { if (draggedId && !busy) event.preventDefault(); }}
+          onDrop={(event) => { event.preventDefault(); dropPage(page.id); }}>
           <div className="arrangement-thumb"><PageThumbnail url={page.thumbnailUrl} title={page.title} /></div>
           <div className="arrangement-copy"><span>#{String(index + 1).padStart(2, "0")}</span><strong>{page.title}</strong><small>{page.code}</small></div>
-          <div className="arrangement-actions"><GripVertical size={16} /><button className="icon-btn" type="button" title={page.hidden ? "恢复页面" : "隐藏页面"} aria-label={page.hidden ? "恢复页面" : "隐藏页面"} disabled={busy} onClick={() => setArrangement({ ...arrangement, pages: arrangement.pages.map((item, itemIndex) => itemIndex === index ? { ...item, hidden: !item.hidden } : item) })}>{page.hidden ? <Eye size={15} /> : <EyeOff size={15} />}</button><button className="icon-btn danger-icon" type="button" title="从当前汇报移出" aria-label="从当前汇报移出" disabled={busy} onClick={() => removePage(page.id)}><Trash2 size={15} /></button></div>
+          <div className="arrangement-actions"><label className="arrangement-select" title="选择页面"><input type="checkbox" aria-label={`选择第 ${index + 1} 页：${page.title}`} checked={selectedIds.has(page.id)} disabled={busy} onChange={() => toggleSelection(page.id)} /></label><GripVertical size={16} /><button className="icon-btn" type="button" title={dirty ? "请先保存编排" : "编辑单页"} aria-label={`编辑第 ${index + 1} 页`} disabled={busy || dirty} onClick={() => page.editableCover ? setCoverEditorOpen(true) : window.open(`?editReport=${encodeURIComponent(asset.id)}&editPage=${encodeURIComponent(page.id)}`, "_blank", "noopener")}><Pencil size={15} /></button><button className="icon-btn" type="button" title={page.hidden ? "恢复页面" : "隐藏页面"} aria-label={page.hidden ? "恢复页面" : "隐藏页面"} disabled={busy} onClick={() => setArrangement({ ...arrangement, pages: arrangement.pages.map((item, itemIndex) => itemIndex === index ? { ...item, hidden: !item.hidden } : item) })}>{page.hidden ? <Eye size={15} /> : <EyeOff size={15} />}</button><button className="icon-btn danger-icon" type="button" title="从当前汇报移出" aria-label="从当前汇报移出" disabled={busy} onClick={() => removePage(page.id)}><Trash2 size={15} /></button></div>
         </article>)}</div></div>
     {coverEditorOpen && <ReportCoverEditor reportId={asset.id} close={() => setCoverEditorOpen(false)} saved={() => { setCoverEditorOpen(false); showToast("封面已保存"); void refreshAsset(asset.id); }} />}
     {saveResult ? <div className="modal arrangement-saved-modal" role="dialog" aria-modal="true" aria-labelledby="arrangement-saved-title" onKeyDown={(event) => { if (event.key === "Escape") setSaveResult(null); }}>
@@ -1453,7 +1563,28 @@ function ReportArrangementWorkspace({ asset, close, showToast, refreshAsset }: {
         <a className="primary" href={saveResult.url} target="_blank" rel="noreferrer" onClick={() => setSaveResult(null)}><Eye size={15} />查看最新汇报</a>
       </footer></section>
     </div> : null}
-    {pickerOpen ? <div className="modal" role="dialog" aria-modal="true"><button className="modal-mask" onClick={closePicker} aria-label="关闭" /><section className={classNames("modal-panel page-picker-panel", pickerError && "has-error")}><header className="modal-head"><div><code>页面素材</code><h2>批量插入页面</h2></div><div className="modal-actions"><input value={pickerQuery} onChange={(event) => setPickerQuery(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void loadPicker(1, true)} placeholder="搜索页面素材" /><button className="icon-btn" onClick={closePicker} aria-label="关闭"><X size={16} /></button></div></header>{pickerError ? <p className="error-text picker-error" role="alert">{pickerError}<button className="secondary" type="button" onClick={() => void loadPicker(pickerPage || 1, !pickerPage)}>重试</button></p> : null}<div className="page-picker-grid" onScroll={(event) => { const el = event.currentTarget; if (el.scrollHeight - el.scrollTop - el.clientHeight < 160) void loadPicker(pickerPage + 1); }}>{pickerAssets.map((item) => <button key={item.id} type="button" className={classNames("page-picker-card", pickedIds.has(item.id) && "is-selected")} disabled={!item.preview_url || arrangement?.pages.some((page) => page.id === item.id)} onClick={() => setPickedIds((current) => { const next = new Set(current); next.has(item.id) ? next.delete(item.id) : next.add(item.id); return next; })}><div className="page-picker-thumb"><PageThumbnail url={item.thumbnail_url} title={item.title} /></div><span>{item.title}</span><small>{item.asset_code}{arrangement?.pages.some((page) => page.id === item.id) ? " · 已在汇报中" : ""}</small></button>)}{pickerLoading ? <div className="empty-state">正在加载…</div> : null}</div><footer className="modal-actions"><span>{pickedIds.size} 页已选择</span><button className="primary" disabled={!pickedIds.size} type="button" onClick={insertPicked}><Plus size={16} />插入所选页面</button></footer></section></div> : null}
+    {pickerOpen ? <div className="modal" role="dialog" aria-modal="true"><button className="modal-mask" onClick={closePicker} aria-label="关闭" /><section className={classNames("modal-panel page-picker-panel", pickerError && "has-error")}><header className="modal-head"><div><code>页面素材</code><h2>批量插入页面</h2></div><div className="modal-actions"><input value={pickerQuery} onChange={(event) => setPickerQuery(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void loadPicker(1, true)} placeholder="搜索页面素材" /><button className="icon-btn" onClick={closePicker} aria-label="关闭"><X size={16} /></button></div></header>{pickerError ? <p className="error-text picker-error" role="alert">{pickerError}<button className="secondary" type="button" onClick={() => void loadPicker(pickerPage || 1, !pickerPage)}>重试</button></p> : null}<div className="page-picker-grid" onScroll={(event) => { const el = event.currentTarget; if (el.scrollHeight - el.scrollTop - el.clientHeight < 160) void loadPicker(pickerPage + 1); }}>{Array.from(pickerGroups, ([key, items]) => {
+      const expanded = expandedPickerGroups.has(key);
+      const representative = items.find(item => item.asset_code.toLowerCase() === pickerQuery.trim().toLowerCase())
+        ?? items.find((item) => pickedIds.has(item.id))
+        ?? items.find((item) => arrangedPickerIds.has(item.id))
+        ?? items.find((item) => item.preview_url)
+        ?? items[0];
+      return <div className="page-picker-group" key={key}>
+        {expanded ? items.map(pickerCard) : pickerCard(representative)}
+        {items.length > 1 && <button type="button" className="secondary page-picker-variants"
+          aria-expanded={expanded} onClick={() => setExpandedPickerGroups((current) => {
+            const next = new Set(current);
+            expanded ? next.delete(key) : next.add(key);
+            return next;
+          })}>
+          {expanded ? "收起同名素材" : `查看 ${items.length} 个同名素材`}
+        </button>}
+      </div>;
+    })}
+    {pickerHasNext && !pickerLoading && <button className="secondary page-picker-more" type="button"
+      onClick={() => void loadPicker(pickerPage + 1)}>加载更多</button>}
+    {pickerLoading ? <div className="empty-state">正在加载…</div> : null}</div><footer className="modal-actions"><span>{pickedIds.size} 页已选择</span><button className="primary" disabled={!pickedIds.size} type="button" onClick={insertPicked}><Plus size={16} />插入所选页面</button></footer></section></div> : null}
     {confirmClose ? <div className="modal" role="dialog" aria-modal="true"><button className="modal-mask" onClick={() => setConfirmClose(false)} aria-label="继续编辑" /><section className="modal-panel confirm-panel"><h2>是否保存编排？</h2><p>当前顺序、隐藏、移出和插入页面尚未生效。</p><footer><button className="secondary" disabled={busy} onClick={() => close()}>放弃修改</button><button className="secondary" disabled={busy} onClick={() => setConfirmClose(false)}>继续编辑</button><button className="primary" disabled={busy} onClick={() => void confirm(false).then((saved) => { if (saved) close(); })}>{busy ? "正在生效" : "保存编排"}</button></footer></section></div> : null}
   </section>;
 }

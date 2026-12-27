@@ -27,12 +27,23 @@ const imageReady=async image=>{await imageLoaded(image);if(image.decode) await i
 async function inspect(doc){
   if(!doc || !doc.body) throw Error('页面未打开');
   if(doc.readyState!=='complete') await new Promise(resolve=>doc.defaultView.addEventListener('load',resolve,{once:true}));
+  // Wait for dynamically mounted material frames and deferred entrances.
+  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  if(doc.querySelector('#pitch-material-previews')) {
+    for(let n=0;n<80 && [...doc.querySelectorAll('iframe.partner-material-frame')].some(
+        f=>f.offsetWidth && !f.srcdoc && !f.getAttribute('src'));n++) await pause(100);
+    await pause(650);
+  }
+  if(doc.querySelector('#end') && doc.querySelector('#track') && doc.querySelector('[data-k="5"]')){
+    doc.querySelector('#end').click();
+    await pause(2100);
+  }
   stage("等待字体");
   doc.body.getBoundingClientRect();
   await doc.fonts.ready;
   if(doc.defaultView.minemPdfErrors?.length) throw Error(doc.defaultView.minemPdfErrors[0]);
   stage("等待图片");
-  await Promise.all(Array.from(doc.images,imageReady));
+  await Promise.all([...doc.images].filter(i=>i.currentSrc || i.getAttribute('src') || i.srcset || i.getClientRects().length).map(imageReady));
   stage("等待入场动效");
   await Promise.all(doc.getAnimations().filter(animation=>Number.isFinite(animation.effect?.getComputedTiming().endTime)).map(animation=>animation.finished.catch(()=>{})));
   stage("等待背景图片");
@@ -42,9 +53,10 @@ async function inspect(doc){
     for(const match of value.matchAll(/url\\(["']?(.*?)["']?\\)/g)) backgrounds.add(match[1]);
   }
   await Promise.all(Array.from(backgrounds,src=>{const image=new Image();image.src=src;return imageReady(image);}));
-  await Promise.all(Array.from(doc.querySelectorAll('iframe'),child=>inspect(child.contentDocument)));
+  await Promise.all([...doc.querySelectorAll('iframe')].filter(f=>f.getClientRects().length).map(child=>inspect(child.contentDocument)));
   for(const video of doc.querySelectorAll('video')){
-    if(video.poster || (!video.getAttribute('src')&&!video.querySelector('source'))) continue;
+    if(video.poster){const img=new Image();img.src=video.poster;await imageReady(img);continue;}
+    if( (!video.getAttribute('src')&&!video.querySelector('source'))) continue;
     if(video.readyState<2) await new Promise((resolve,reject)=>{
       video.addEventListener('loadeddata',resolve,{once:true});
       video.addEventListener('error',()=>reject(Error('视频未能解码')),{once:true});
