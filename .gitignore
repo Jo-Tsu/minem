@@ -40,6 +40,12 @@ desktop/*.dmg
 # Local project data
 /runtime/
 
+# Third-party Deck packages and local installation record
+/.agents/skills/feishu-deck-h5/
+/.agents/skills/feishu-deck-pdf/
+/.agents/skills/pptx-to-deck/
+/.agents/deck-install.json
+
 # Local product audits, fixtures and validation output
 /work/
 

@@ -1,0 +1,10 @@
+--- a/.agents/skills/pptx-to-deck/assets/build_pptx.py
++++ b/.agents/skills/pptx-to-deck/assets/build_pptx.py
+@@ -1459,5 +1459,6 @@
+     elements: list = []
+     bg = slide_bg(slide, prs)
+-    if bg and bg.upper() != "#FFFFFF":
++    # The H5 theme is dark, so even PowerPoint's default white must be opaque.
++    if bg:
+         elements.append({"id": idgen.next(), "type": "shape", "kind": "rect",
+                          "x": 0, "y": 0, "w": SLIDE_W, "h": SLIDE_H,
